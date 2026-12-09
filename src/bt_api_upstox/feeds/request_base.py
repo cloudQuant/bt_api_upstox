@@ -1,0 +1,805 @@
+"""Real HTTP REST transport base for Upstox API v2/v3 (`UpstoxRequestData`)."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import threading
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from typing import Any
+
+import httpx
+from bt_api_base.adapter.security import CredentialBinding
+from bt_api_base.adapter.transport import (
+    AsyncHttpEngine,
+    EndpointSpec,
+    HttpEngine,
+    OperationKind,
+    PayloadEncoding,
+    RestFeedMixin,
+)
+from bt_api_base.containers.requestdatas.request_data import RequestData
+from bt_api_base.contracts.errors import CapabilityNotSupportedError, ContractError
+from bt_api_base.error import UnifiedError
+from bt_api_base.exceptions import RequestFailedError
+from bt_api_base.feeds.capability import Capability
+from bt_api_base.feeds.feed import Feed
+from bt_api_base.persistence.canonical_json import canonical_decimal_text
+from bt_api_base.rate_limiter import RateLimiter, RateLimitRule, RateLimitScope, RateLimitType
+
+from bt_api_upstox.auth import (
+    build_upstox_oauth_dialog_url,
+    build_upstox_oauth_token_form,
+    build_upstox_rest_headers,
+    compute_next_upstox_daily_expiry_utc,
+    extract_auth_code_from_redirect,
+    extract_upstox_credentials,
+    has_usable_upstox_token,
+    has_writable_upstox_token,
+    is_upstox_token_expired,
+    normalize_bearer_token,
+    validate_no_control_chars,
+)
+from bt_api_upstox.environment import (
+    HFT_ORDER_ENDPOINT_KEYS,
+    UAT_ENABLED_ENDPOINT_KEYS,
+    UpstoxEndpointProfile,
+)
+from bt_api_upstox.errors import UpstoxErrorTranslator, is_upstox_payload_error
+from bt_api_upstox.exchange_data import UPSTOX_V3_ENDPOINT_KEYS, UpstoxExchangeDataStock
+from bt_api_upstox.instrument_rules import decompress_upstox_instruments_bytes
+
+__all__ = [
+    "UpstoxRequestData",
+    "WireEntryTracker",
+    "build_default_upstox_rate_limiter",
+]
+
+
+@dataclass
+class WireEntryTracker:
+    """Tracks whether execution entered the HTTP wire call during a single-attempt write."""
+
+    entered: bool = False
+
+
+def _serialize_json_sequence(items: Sequence[Any]) -> str:
+    def _default(obj: object) -> Any:
+        if isinstance(obj, Decimal):
+            return float(canonical_decimal_text(obj))
+        raise TypeError(f"Unsupported JSON object: {type(obj).__name__}")
+
+    return json.dumps(list(items), separators=(",", ":"), ensure_ascii=False, default=_default)
+
+
+def build_default_upstox_rate_limiter(*, sebi_registered_algo: bool = False) -> RateLimiter:
+    """Build official Upstox v2/v3 rate limiter (`10/s` orders or `50/s` SEBI algo, `50/s` global)."""
+    order_rps = 50 if sebi_registered_algo else 10
+    return RateLimiter(
+        [
+            RateLimitRule(
+                name="upstox_order_rps",
+                type=RateLimitType.SLIDING_WINDOW,
+                limit=order_rps,
+                interval=1,
+                scope=RateLimitScope.ENDPOINT,
+                endpoint="/order*",
+            ),
+            RateLimitRule(
+                name="upstox_multi_order_4_rps",
+                type=RateLimitType.SLIDING_WINDOW,
+                limit=4,
+                interval=1,
+                scope=RateLimitScope.ENDPOINT,
+                endpoint="/order/multi/*",
+            ),
+            RateLimitRule(
+                name="upstox_standard_50_rps",
+                type=RateLimitType.SLIDING_WINDOW,
+                limit=50,
+                interval=1,
+                scope=RateLimitScope.GLOBAL,
+            ),
+        ]
+    )
+
+
+class UpstoxRequestData(Feed, RestFeedMixin):
+    """Zero-fake-data HTTP REST base feed for Upstox API v2/v3."""
+
+    @classmethod
+    def _capabilities(cls) -> set[Capability]:
+        return {
+            Capability.GET_TICK,
+            Capability.GET_DEPTH,
+            Capability.GET_KLINE,
+            Capability.GET_EXCHANGE_INFO,
+            Capability.MAKE_ORDER,
+            Capability.CANCEL_ORDER,
+            Capability.QUERY_ORDER,
+            Capability.QUERY_OPEN_ORDERS,
+            Capability.GET_DEALS,
+            Capability.GET_BALANCE,
+            Capability.GET_ACCOUNT,
+            Capability.GET_POSITION,
+        }
+
+    def __init__(self, data_queue: Any = None, **kwargs: Any) -> None:
+        working_kwargs = dict(kwargs)
+        raw_env = working_kwargs.pop("environment", None)
+        raw_paper = working_kwargs.pop("paper", None)
+        use_hft_order_host = bool(working_kwargs.pop("use_hft_order_host", True))
+        sebi_registered_algo = bool(working_kwargs.pop("sebi_registered_algo", False))
+        custom_rest_url = working_kwargs.pop("custom_rest_url", None) or working_kwargs.pop(
+            "base_url", None
+        )
+        custom_order_url = working_kwargs.pop("custom_order_url", None)
+        custom_ws_url = working_kwargs.pop("custom_ws_url", None)
+        custom_portfolio_ws_url = working_kwargs.pop("custom_portfolio_ws_url", None)
+        working_kwargs.pop("allow_env_credentials", None)
+        sync_transport: httpx.BaseTransport | None = working_kwargs.pop("transport", None)
+        async_transport: httpx.AsyncBaseTransport | None = working_kwargs.pop(
+            "async_transport", None
+        )
+        rate_limiter: RateLimiter | None = working_kwargs.pop("rate_limiter", None)
+        enable_rate_limit: bool | None = working_kwargs.pop("enable_rate_limit", None)
+        timeout_sec = float(working_kwargs.pop("timeout_sec", working_kwargs.get("timeout", 10.0)))
+        max_read_retries = int(working_kwargs.pop("max_read_retries", 2))
+
+        binding = extract_upstox_credentials(working_kwargs)
+
+        working_kwargs.setdefault("exchange_name", "UPSTOX")
+        super().__init__(data_queue, **working_kwargs)
+        self._http_client.close()
+
+        try:
+            self.asset_type = str(working_kwargs.get("asset_type") or "STK").strip().upper()
+            self._params = UpstoxExchangeDataStock(
+                paper=raw_paper,
+                environment=str(raw_env) if raw_env is not None else None,
+                use_hft_order_host=use_hft_order_host,
+                custom_rest_url=str(custom_rest_url) if custom_rest_url is not None else None,
+                custom_order_url=str(custom_order_url) if custom_order_url is not None else None,
+                custom_ws_url=str(custom_ws_url) if custom_ws_url is not None else None,
+                custom_portfolio_ws_url=(
+                    str(custom_portfolio_ws_url) if custom_portfolio_ws_url is not None else None
+                ),
+            )
+            self._environment: str = self._params.environment
+            self.paper: bool = self._params.paper
+            self._profile: UpstoxEndpointProfile = self._params.profile
+            self._credential_binding: CredentialBinding = binding
+            self._token_expiry_utc: datetime | None = None
+
+            is_mock_transport = isinstance(sync_transport, httpx.MockTransport) or isinstance(
+                async_transport, httpx.MockTransport
+            )
+            if rate_limiter is not None:
+                self._rate_limiter: RateLimiter | None = rate_limiter
+            elif enable_rate_limit is False or (enable_rate_limit is None and is_mock_transport):
+                self._rate_limiter = None
+            else:
+                self._rate_limiter = build_default_upstox_rate_limiter(
+                    sebi_registered_algo=sebi_registered_algo
+                )
+
+            self._sync_transport = sync_transport
+            self._async_transport = async_transport
+
+            self.http_engine = HttpEngine(
+                venue="UPSTOX",
+                base_url=self._profile.rest_base_url,
+                timeout_sec=timeout_sec,
+                max_read_retries=max_read_retries,
+                rate_limiter=self._rate_limiter,
+                binding=self._credential_binding,
+                transport=sync_transport,
+            )
+            self.v3_http_engine = HttpEngine(
+                venue="UPSTOX",
+                base_url=self._profile.rest_v3_base_url,
+                timeout_sec=timeout_sec,
+                max_read_retries=max_read_retries,
+                rate_limiter=self._rate_limiter,
+                binding=self._credential_binding,
+                transport=sync_transport,
+            )
+            self.order_http_engine = HttpEngine(
+                venue="UPSTOX",
+                base_url=self._profile.order_base_url,
+                timeout_sec=timeout_sec,
+                max_read_retries=0,
+                rate_limiter=self._rate_limiter,
+                binding=self._credential_binding,
+                transport=sync_transport,
+            )
+            self.order_v3_http_engine = HttpEngine(
+                venue="UPSTOX",
+                base_url=self._profile.order_v3_base_url,
+                timeout_sec=timeout_sec,
+                max_read_retries=0,
+                rate_limiter=self._rate_limiter,
+                binding=self._credential_binding,
+                transport=sync_transport,
+            )
+            self.async_http_engine = AsyncHttpEngine(
+                venue="UPSTOX",
+                base_url=self._profile.rest_base_url,
+                timeout_sec=timeout_sec,
+                max_read_retries=max_read_retries,
+                rate_limiter=self._rate_limiter,
+                binding=self._credential_binding,
+                transport=async_transport,
+            )
+            self.async_v3_http_engine = AsyncHttpEngine(
+                venue="UPSTOX",
+                base_url=self._profile.rest_v3_base_url,
+                timeout_sec=timeout_sec,
+                max_read_retries=max_read_retries,
+                rate_limiter=self._rate_limiter,
+                binding=self._credential_binding,
+                transport=async_transport,
+            )
+            self.async_order_http_engine = AsyncHttpEngine(
+                venue="UPSTOX",
+                base_url=self._profile.order_base_url,
+                timeout_sec=timeout_sec,
+                max_read_retries=0,
+                rate_limiter=self._rate_limiter,
+                binding=self._credential_binding,
+                transport=async_transport,
+            )
+            self.async_order_v3_http_engine = AsyncHttpEngine(
+                venue="UPSTOX",
+                base_url=self._profile.order_v3_base_url,
+                timeout_sec=timeout_sec,
+                max_read_retries=0,
+                rate_limiter=self._rate_limiter,
+                binding=self._credential_binding,
+                transport=async_transport,
+            )
+            self.instruments_http_engine = HttpEngine(
+                venue="UPSTOX",
+                base_url=self._profile.instruments_base_url,
+                timeout_sec=max(timeout_sec, 25.0),
+                max_read_retries=max_read_retries,
+                transport=sync_transport,
+            )
+            self._wire_local = threading.local()
+            self._is_closed = False
+            self._connected = True
+        except BaseException:
+            with contextlib.suppress(Exception):
+                self._close_sync_engines()
+            raise
+
+    def _close_sync_engines(self) -> None:
+        for attr in (
+            "http_engine",
+            "v3_http_engine",
+            "order_http_engine",
+            "order_v3_http_engine",
+            "instruments_http_engine",
+        ):
+            eng = getattr(self, attr, None)
+            if eng is not None:
+                eng.close()
+
+    @property
+    def credential_binding(self) -> CredentialBinding:
+        return self._credential_binding
+
+    @property
+    def environment(self) -> str:
+        return self._environment
+
+    @property
+    def is_closed(self) -> bool:
+        return self._is_closed
+
+    @property
+    def user_id(self) -> str:
+        return str(self._credential_binding.public_metadata.get("user_id") or "").strip()
+
+    def has_credentials(self, *, for_write: bool = False) -> bool:
+        if self._is_closed:
+            return False
+        if for_write:
+            if not has_writable_upstox_token(
+                self._credential_binding, environment=self._environment
+            ):
+                return False
+        elif not has_usable_upstox_token(self._credential_binding, environment=self._environment):
+            return False
+        return not is_upstox_token_expired(
+            self._credential_binding,
+            environment=self._environment,
+            for_write=for_write,
+            explicit_expiry_utc=self._token_expiry_utc,
+        )
+
+    def is_connected(self) -> bool:
+        return self._connected and not self._is_closed
+
+    def connect(self) -> None:
+        if self._is_closed:
+            raise ContractError("[UPSTOX] Cannot reconnect a closed UpstoxRequestData instance")
+        self._connected = True
+
+    def disconnect(self) -> None:
+        self._connected = False
+        self._is_closed = True
+        self._close_sync_engines()
+        super().disconnect()
+
+    async def aclose(self) -> None:
+        self._connected = False
+        self._is_closed = True
+        self._close_sync_engines()
+        await self.async_http_engine.aclose()
+        await self.async_v3_http_engine.aclose()
+        await self.async_order_http_engine.aclose()
+        await self.async_order_v3_http_engine.aclose()
+
+    def get_environment_info(self) -> dict[str, Any]:
+        return {
+            "venue": "UPSTOX",
+            "environment": self._environment,
+            "paper": self.paper,
+            "rest_base_url": self._profile.rest_base_url,
+            "rest_v3_base_url": self._profile.rest_v3_base_url,
+            "order_base_url": self._profile.order_base_url,
+            "order_v3_base_url": self._profile.order_v3_base_url,
+            "instruments_base_url": self._profile.instruments_base_url,
+            "market_ws_url": self._profile.market_ws_url,
+            "portfolio_ws_url": self._profile.portfolio_ws_url,
+            "use_hft_order_host": self._profile.use_hft_order_host,
+            "verified": True,
+        }
+
+    def translate_error(self, payload: Any) -> UnifiedError | None:
+        if not isinstance(payload, Mapping):
+            return None
+        return UpstoxErrorTranslator.translate(dict(payload), "UPSTOX")
+
+    @contextlib.contextmanager
+    def track_wire_entry(self) -> Iterator[WireEntryTracker]:
+        tracker = WireEntryTracker(entered=False)
+        prev = getattr(self._wire_local, "tracker", None)
+        self._wire_local.tracker = tracker
+        try:
+            yield tracker
+        finally:
+            self._wire_local.tracker = prev
+
+    def _mark_wire_entered(self) -> None:
+        tracker = getattr(self._wire_local, "tracker", None)
+        if isinstance(tracker, WireEntryTracker):
+            tracker.entered = True
+
+    def _check_endpoint_availability(self, endpoint_key: str) -> None:
+        if (
+            self._profile.is_official_uat_host
+            and endpoint_key in self._params.rest_paths
+            and endpoint_key not in UAT_ENABLED_ENDPOINT_KEYS
+        ):
+            raise CapabilityNotSupportedError(
+                f"[UPSTOX___STK] Official Upstox test host ({self._profile.rest_base_url}) only "
+                f"supports Order execution APIs (place/modify/cancel); {endpoint_key!r} is disabled"
+            )
+
+    def _select_sync_engine(self, endpoint_key: str) -> HttpEngine:
+        is_v3 = endpoint_key in UPSTOX_V3_ENDPOINT_KEYS
+        is_order = endpoint_key in HFT_ORDER_ENDPOINT_KEYS
+        if is_order:
+            return self.order_v3_http_engine if is_v3 else self.order_http_engine
+        return self.v3_http_engine if is_v3 else self.http_engine
+
+    def _select_async_engine(self, endpoint_key: str) -> AsyncHttpEngine:
+        is_v3 = endpoint_key in UPSTOX_V3_ENDPOINT_KEYS
+        is_order = endpoint_key in HFT_ORDER_ENDPOINT_KEYS
+        if is_order:
+            return self.async_order_v3_http_engine if is_v3 else self.async_order_http_engine
+        return self.async_v3_http_engine if is_v3 else self.async_http_engine
+
+    def _resolve_endpoint(
+        self,
+        endpoint_key_or_path: str,
+        *,
+        method: str | None = None,
+        path_params: Mapping[str, str] | None = None,
+    ) -> tuple[str, str]:
+        if endpoint_key_or_path in self._params.rest_paths:
+            self._check_endpoint_availability(endpoint_key_or_path)
+            resolved_method = (method or self._params.get_rest_method(endpoint_key_or_path)).upper()
+            clean_params = {
+                k: validate_no_control_chars(str(v).strip(), field_name=k)
+                for k, v in (path_params or {}).items()
+            }
+            resolved_path = self._params.get_rest_path(endpoint_key_or_path, **clean_params)
+            return resolved_method, resolved_path
+        resolved_method = (method or "GET").upper()
+        resolved_path = (
+            endpoint_key_or_path
+            if endpoint_key_or_path.startswith("/")
+            else f"/{endpoint_key_or_path}"
+        )
+        return resolved_method, resolved_path
+
+    def request(
+        self,
+        endpoint_key_or_path: str,
+        *,
+        method: str | None = None,
+        path_params: Mapping[str, str] | None = None,
+        params: Mapping[str, Any] | None = None,
+        body: Mapping[str, Any] | Sequence[Any] | None = None,
+        extra_data: Mapping[str, Any] | None = None,
+        operation_kind: OperationKind = "read",
+        encoding: PayloadEncoding | None = None,
+        authenticated: bool = True,
+        algo_name: str | None = None,
+        client_order_id: str | None = None,
+        normalize_func: Callable[[Any, dict[str, Any]], Any] | None = None,
+    ) -> RequestData:
+        """Execute a synchronous Upstox v2/v3 HTTP call via the appropriate `HttpEngine`."""
+        if self._is_closed:
+            raise ContractError("[UPSTOX] UpstoxRequestData is already closed")
+        resolved_method, resolved_path = self._resolve_endpoint(
+            endpoint_key_or_path, method=method, path_params=path_params
+        )
+        has_body = body is not None and resolved_method in {"POST", "PUT", "PATCH", "DELETE"}
+        eff_encoding: PayloadEncoding = (
+            encoding if encoding is not None else ("json" if has_body else "query")
+        )
+        wire_body: Mapping[str, Any] | str | None = None
+        if has_body:
+            if isinstance(body, Mapping):
+                wire_body = body
+            elif isinstance(body, Sequence) and not isinstance(body, str | bytes):
+                wire_body = _serialize_json_sequence(body)
+
+        if authenticated:
+            content_type = (
+                "application/x-www-form-urlencoded"
+                if (has_body and eff_encoding == "form")
+                else ("application/json" if has_body else None)
+            )
+            headers = build_upstox_rest_headers(
+                self._credential_binding,
+                environment=self._environment,
+                for_write=(operation_kind == "write"),
+                content_type=content_type,
+                algo_name=algo_name,
+            )
+        else:
+            headers = {"Accept": "application/json"}
+            if has_body and eff_encoding == "form":
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+
+        spec = EndpointSpec(
+            method=resolved_method,
+            path=resolved_path,
+            operation_kind=operation_kind,
+            encoding=eff_encoding,
+            signed=False,
+        )
+        engine = self._select_sync_engine(endpoint_key_or_path)
+        self._mark_wire_entered()
+        raw_resp = engine.request(
+            spec,
+            params=params,
+            body=wire_body,
+            headers=headers,
+            client_order_id=client_order_id,
+        )
+        merged_extra: dict[str, Any] = {
+            "exchange_name": self.exchange_name,
+            "asset_type": self.asset_type,
+            "environment": self._environment,
+            "request_type": endpoint_key_or_path,
+            **(dict(extra_data) if extra_data else {}),
+        }
+        return RequestData(raw_resp, merged_extra, normalize_func=normalize_func)
+
+    async def async_request(
+        self,
+        endpoint_key_or_path: str,
+        *,
+        method: str | None = None,
+        path_params: Mapping[str, str] | None = None,
+        params: Mapping[str, Any] | None = None,
+        body: Mapping[str, Any] | Sequence[Any] | None = None,
+        extra_data: Mapping[str, Any] | None = None,
+        operation_kind: OperationKind = "read",
+        encoding: PayloadEncoding | None = None,
+        authenticated: bool = True,
+        algo_name: str | None = None,
+        client_order_id: str | None = None,
+        normalize_func: Callable[[Any, dict[str, Any]], Any] | None = None,
+    ) -> RequestData:
+        """Execute an asynchronous Upstox v2/v3 HTTP call via `AsyncHttpEngine`."""
+        if self._is_closed:
+            raise ContractError("[UPSTOX] UpstoxRequestData is already closed")
+        resolved_method, resolved_path = self._resolve_endpoint(
+            endpoint_key_or_path, method=method, path_params=path_params
+        )
+        has_body = body is not None and resolved_method in {"POST", "PUT", "PATCH", "DELETE"}
+        eff_encoding: PayloadEncoding = (
+            encoding if encoding is not None else ("json" if has_body else "query")
+        )
+        wire_body: Mapping[str, Any] | str | None = None
+        if has_body:
+            if isinstance(body, Mapping):
+                wire_body = body
+            elif isinstance(body, Sequence) and not isinstance(body, str | bytes):
+                wire_body = _serialize_json_sequence(body)
+
+        if authenticated:
+            content_type = (
+                "application/x-www-form-urlencoded"
+                if (has_body and eff_encoding == "form")
+                else ("application/json" if has_body else None)
+            )
+            headers = build_upstox_rest_headers(
+                self._credential_binding,
+                environment=self._environment,
+                for_write=(operation_kind == "write"),
+                content_type=content_type,
+                algo_name=algo_name,
+            )
+        else:
+            headers = {"Accept": "application/json"}
+            if has_body and eff_encoding == "form":
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+
+        spec = EndpointSpec(
+            method=resolved_method,
+            path=resolved_path,
+            operation_kind=operation_kind,
+            encoding=eff_encoding,
+            signed=False,
+        )
+        engine = self._select_async_engine(endpoint_key_or_path)
+        self._mark_wire_entered()
+        raw_resp = await engine.request(
+            spec,
+            params=params,
+            body=wire_body,
+            headers=headers,
+            client_order_id=client_order_id,
+        )
+        merged_extra: dict[str, Any] = {
+            "exchange_name": self.exchange_name,
+            "asset_type": self.asset_type,
+            "environment": self._environment,
+            "request_type": endpoint_key_or_path,
+            **(dict(extra_data) if extra_data else {}),
+        }
+        return RequestData(raw_resp, merged_extra, normalize_func=normalize_func)
+
+    def _update_access_tokens(
+        self,
+        access_token: str,
+        *,
+        extended_token: str | None = None,
+        user_id: str | None = None,
+    ) -> None:
+        tok = normalize_bearer_token(access_token, field_name="access_token")
+        extra = dict(self._credential_binding.extra_secrets)
+        extra["access_token"] = tok
+        if extended_token and str(extended_token).strip():
+            extra["analytics_token"] = normalize_bearer_token(
+                str(extended_token), field_name="analytics_token"
+            )
+        meta = dict(self._credential_binding.public_metadata)
+        if user_id and str(user_id).strip():
+            meta["user_id"] = validate_no_control_chars(str(user_id).strip(), field_name="user_id")
+
+        self._credential_binding = CredentialBinding(
+            venue="UPSTOX",
+            api_key=self._credential_binding.api_key,
+            api_secret=self._credential_binding.api_secret,
+            passphrase=self._credential_binding.passphrase,
+            extra_secrets=extra,
+            public_metadata=meta,
+        )
+        for eng in (
+            self.http_engine,
+            self.v3_http_engine,
+            self.order_http_engine,
+            self.order_v3_http_engine,
+            self.async_http_engine,
+            self.async_v3_http_engine,
+            self.async_order_http_engine,
+            self.async_order_v3_http_engine,
+        ):
+            eng.binding = self._credential_binding
+        self._token_expiry_utc = compute_next_upstox_daily_expiry_utc()
+
+    # ------------------------------------------------------------------
+    # OAuth 2.0, TOTP, Indie Token Request & Logout (v2/v3)
+    # ------------------------------------------------------------------
+    def get_oauth_dialog_url(
+        self,
+        *,
+        redirect_uri: str | None = None,
+        state: str | None = None,
+    ) -> str:
+        """Return Step-1 OAuth 2.0 login dialog URL (`GET /v2/login/authorization/dialog`)."""
+        return build_upstox_oauth_dialog_url(
+            self._credential_binding,
+            redirect_uri=redirect_uri,
+            state=state,
+            rest_base_url=self._profile.rest_base_url,
+        )
+
+    def exchange_oauth_code_for_token(
+        self,
+        code: str,
+        *,
+        redirect_uri: str | None = None,
+    ) -> RequestData:
+        """Call Step-2 `POST /v2/login/authorization/token` (`application/x-www-form-urlencoded`)."""
+        form_data = build_upstox_oauth_token_form(
+            self._credential_binding,
+            code=code,
+            redirect_uri=redirect_uri,
+        )
+        resp = self.request(
+            "oauth_get_token",
+            body=form_data,
+            encoding="form",
+            operation_kind="write",
+            authenticated=False,
+        )
+        raw = resp.get_input_data()
+        if isinstance(raw, Mapping) and not is_upstox_payload_error(raw):
+            inner = raw.get("data") if isinstance(raw.get("data"), Mapping) else raw
+            tok = str(inner.get("access_token") or "").strip()
+            if tok:
+                self._update_access_tokens(
+                    tok,
+                    extended_token=str(inner.get("extended_token") or "") or None,
+                    user_id=str(inner.get("user_id") or "") or None,
+                )
+        return resp
+
+    def bind_oauth_redirect(
+        self,
+        redirect_url: str,
+        *,
+        expected_state: str | None = None,
+        redirect_uri: str | None = None,
+    ) -> RequestData:
+        """Extract `?code=...` from OAuth redirect URL and exchange it for a daily `access_token`."""
+        auth_code = extract_auth_code_from_redirect(redirect_url, expected_state=expected_state)
+        return self.exchange_oauth_code_for_token(auth_code, redirect_uri=redirect_uri)
+
+    def generate_access_token_totp(
+        self,
+        *,
+        totp: str | None = None,
+        pin: str | None = None,
+        client_id: str | None = None,
+        client_secret: str | None = None,
+    ) -> RequestData:
+        """Call automated TOTP token endpoint (`POST /v2/totp-login/authorization/token`)."""
+        cid = validate_no_control_chars(
+            str(client_id or self._credential_binding.api_key or "").strip(),
+            field_name="client_id",
+        )
+        csec = validate_no_control_chars(
+            str(client_secret or self._credential_binding.api_secret or "").strip(),
+            field_name="client_secret",
+        )
+        totp_val = validate_no_control_chars(
+            str(totp or self._credential_binding.extra_secrets.get("totp") or "").strip(),
+            field_name="totp",
+        )
+        pin_val = validate_no_control_chars(
+            str(pin or self._credential_binding.extra_secrets.get("pin") or "").strip(),
+            field_name="pin",
+        )
+        if not cid or not csec or not totp_val or not pin_val:
+            raise ContractError(
+                "[UPSTOX] generate_access_token_totp requires api_key, api_secret, pin, and totp"
+            )
+        resp = self.request(
+            "totp_get_token",
+            body={
+                "client_id": cid,
+                "client_secret": csec,
+                "totp": totp_val,
+                "pin": pin_val,
+            },
+            operation_kind="write",
+            authenticated=False,
+        )
+        raw = resp.get_input_data()
+        if isinstance(raw, Mapping) and not is_upstox_payload_error(raw):
+            inner = raw.get("data") if isinstance(raw.get("data"), Mapping) else raw
+            tok = str(inner.get("access_token") or "").strip()
+            if tok:
+                self._update_access_tokens(
+                    tok,
+                    extended_token=str(inner.get("extended_token") or "") or None,
+                    user_id=str(inner.get("user_id") or "") or None,
+                )
+        return resp
+
+    def request_access_token_v3(
+        self,
+        *,
+        client_id: str | None = None,
+        client_secret: str | None = None,
+    ) -> RequestData:
+        """Call semi-automated Indie token request (`POST /v3/login/auth/token/request/{client_id}`)."""
+        cid = validate_no_control_chars(
+            str(client_id or self._credential_binding.api_key or "").strip(),
+            field_name="client_id",
+        )
+        csec = validate_no_control_chars(
+            str(client_secret or self._credential_binding.api_secret or "").strip(),
+            field_name="client_secret",
+        )
+        if not cid or not csec:
+            raise ContractError("[UPSTOX] request_access_token_v3 requires api_key and api_secret")
+        return self.request(
+            "request_access_token_v3",
+            path_params={"client_id": cid},
+            body={"client_secret": csec},
+            operation_kind="write",
+            authenticated=False,
+        )
+
+    def logout(self) -> RequestData:
+        """Call official `DELETE /v2/logout` to revoke the active daily `access_token`."""
+        return self.request("logout", operation_kind="write")
+
+    # ------------------------------------------------------------------
+    # Public BOD Instruments Download (`assets.upstox.com`)
+    # ------------------------------------------------------------------
+    def download_instruments_json(self, exchange: str = "complete") -> str:
+        """Download and decompress BOD `{complete,NSE,BSE,MCX,suspended}.json.gz`."""
+        if self._is_closed:
+            raise ContractError("[UPSTOX] UpstoxRequestData is already closed")
+        clean_ex = validate_no_control_chars(str(exchange or "complete").strip(), field_name="exchange")
+        path = f"/{clean_ex}.json.gz"
+        client = self.instruments_http_engine._get_client()
+        resp = client.get(path, headers={"Accept": "application/json, application/gzip"})
+        if resp.status_code >= 400:
+            raise RequestFailedError(
+                venue="UPSTOX",
+                status_code=resp.status_code,
+                message=f"GET {path} failed with HTTP {resp.status_code}",
+            )
+        return decompress_upstox_instruments_bytes(resp.content)
+
+    def download_instruments_csv(self, exchange: str = "complete") -> str:
+        """Download and decompress BOD `{complete,NSE,BSE,MCX,suspended}.csv.gz`."""
+        if self._is_closed:
+            raise ContractError("[UPSTOX] UpstoxRequestData is already closed")
+        clean_ex = validate_no_control_chars(str(exchange or "complete").strip(), field_name="exchange")
+        path = f"/{clean_ex}.csv.gz"
+        client = self.instruments_http_engine._get_client()
+        resp = client.get(path, headers={"Accept": "text/csv, application/gzip"})
+        if resp.status_code >= 400:
+            raise RequestFailedError(
+                venue="UPSTOX",
+                status_code=resp.status_code,
+                message=f"GET {path} failed with HTTP {resp.status_code}",
+            )
+        return decompress_upstox_instruments_bytes(resp.content)
+
+    def cancel_all(self, symbol: Any = None, extra_data: Any = None, **kwargs: Any) -> Any:
+        """Fail closed: Upstox `DELETE /v2/order/multi/cancel` rejects batches > 10 orders."""
+        del symbol, extra_data, kwargs
+        raise CapabilityNotSupportedError(
+            "[UPSTOX___STK] Upstox DELETE /v2/order/multi/cancel caps batches at 10 orders and "
+            "rejects >10 open orders; cancel verified open orders individually via cancel_order() "
+            "(or invoke cancel_multi_order() explicitly for <=10 filtered orders)"
+        )
