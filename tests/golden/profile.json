@@ -1,0 +1,16 @@
+{
+  "status": "success",
+  "data": {
+    "email": "trader.demo@example.in",
+    "exchanges": ["NSE", "NFO", "BSE", "CDS", "BFO", "BCD", "MCX"],
+    "products": ["D", "CO", "I", "MTF"],
+    "broker": "UPSTOX",
+    "user_id": "UPX881920",
+    "user_name": "DEMO RETAIL TRADER",
+    "order_types": ["MARKET", "LIMIT", "SL", "SL-M"],
+    "user_type": "individual",
+    "poa": false,
+    "ddpi": true,
+    "is_active": true
+  }
+}

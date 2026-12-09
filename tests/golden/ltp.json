@@ -1,0 +1,9 @@
+{
+  "status": "success",
+  "data": {
+    "NSE_EQ:NHPC": {
+      "last_price": 84.35,
+      "instrument_token": "NSE_EQ|INE848E01016"
+    }
+  }
+}

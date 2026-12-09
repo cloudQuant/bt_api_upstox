@@ -1,0 +1,82 @@
+{
+  "invalid_token": {
+    "status": "error",
+    "errors": [
+      {
+        "errorCode": "UDAPI100050",
+        "message": "Invalid token used to access API",
+        "propertyPath": null,
+        "invalidValue": null,
+        "error_code": "UDAPI100050",
+        "property_path": null,
+        "invalid_value": null
+      }
+    ]
+  },
+  "extended_token_forbidden": {
+    "status": "error",
+    "errors": [
+      {
+        "errorCode": "UDAPI100067",
+        "message": "The API you are trying to access is not permitted with an extended_token",
+        "propertyPath": null,
+        "invalidValue": null
+      }
+    ]
+  },
+  "rate_limited": {
+    "status": "error",
+    "errors": [
+      {
+        "errorCode": "UDAPI10005",
+        "message": "Too Many Request Sent",
+        "propertyPath": null,
+        "invalidValue": null
+      }
+    ]
+  },
+  "order_not_found": {
+    "status": "error",
+    "errors": [
+      {
+        "errorCode": "UDAPI100010",
+        "message": "Order not found",
+        "propertyPath": "order_id",
+        "invalidValue": "999999"
+      }
+    ]
+  },
+  "insufficient_funds": {
+    "status": "error",
+    "errors": [
+      {
+        "errorCode": "UDAPI1087",
+        "message": "Insufficient funds available in equity segment to place order",
+        "propertyPath": null,
+        "invalidValue": null
+      }
+    ]
+  },
+  "invalid_input": {
+    "status": "error",
+    "errors": [
+      {
+        "errorCode": "UDAPI100038",
+        "message": "Invalid input passed to the API",
+        "propertyPath": "instrument_token",
+        "invalidValue": "BAD"
+      }
+    ]
+  },
+  "internal_server_ambiguous": {
+    "status": "error",
+    "errors": [
+      {
+        "errorCode": "UDAPI100500",
+        "message": "Something went wrong... please contact us",
+        "propertyPath": null,
+        "invalidValue": null
+      }
+    ]
+  }
+}

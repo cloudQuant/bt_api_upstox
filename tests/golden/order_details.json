@@ -1,0 +1,32 @@
+{
+  "status": "success",
+  "data": {
+    "exchange": "NSE",
+    "product": "D",
+    "price": 1475.00,
+    "quantity": 10,
+    "status": "complete",
+    "guid": "guid-003",
+    "tag": "upx-coid-003",
+    "instrument_token": "NSE_EQ|INE002A01018",
+    "placed_by": "UPX881920",
+    "trading_symbol": "RELIANCE",
+    "order_type": "LIMIT",
+    "validity": "DAY",
+    "trigger_price": 0.0,
+    "disclosed_quantity": 0,
+    "transaction_type": "BUY",
+    "average_price": 1472.85,
+    "filled_quantity": 10,
+    "pending_quantity": 0,
+    "status_message": null,
+    "exchange_order_id": "1100000000991103",
+    "parent_order_id": "NA",
+    "order_id": "240108010445132",
+    "variety": "SIMPLE",
+    "order_timestamp": "2026-11-13 09:30:00",
+    "exchange_timestamp": "2026-11-13 09:30:01",
+    "is_amo": false,
+    "order_request_id": "1"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "status": "success",
+  "data": [
+    {
+      "exchange": "NSE",
+      "product": "D",
+      "trading_symbol": "RELIANCE",
+      "tradingsymbol": "RELIANCE",
+      "instrument_token": "NSE_EQ|INE002A01018",
+      "order_type": "LIMIT",
+      "transaction_type": "BUY",
+      "quantity": 10,
+      "exchange_order_id": "1100000000991103",
+      "order_id": "240108010445132",
+      "exchange_timestamp": "2026-11-13 09:30:01",
+      "average_price": 1472.85,
+      "trade_id": "50091502",
+      "order_ref_id": "udapi-003",
+      "order_timestamp": "2026-11-13 09:30:00"
+    }
+  ]
+}

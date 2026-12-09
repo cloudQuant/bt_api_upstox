@@ -1,0 +1,44 @@
+{
+  "status": "success",
+  "data": {
+    "NSE_EQ:IDEA": {
+      "ohlc": {
+        "open": 12.70,
+        "high": 13.05,
+        "low": 12.62,
+        "close": 12.81
+      },
+      "depth": {
+        "buy": [
+          {"quantity": 1200, "price": 12.96, "orders": 4},
+          {"quantity": 800, "price": 12.96, "orders": 2},
+          {"quantity": 2500, "price": 12.95, "orders": 6},
+          {"quantity": 0, "price": 0.0, "orders": 0},
+          {"quantity": 0, "price": 0.0, "orders": 0}
+        ],
+        "sell": [
+          {"quantity": 1500, "price": 12.98, "orders": 5},
+          {"quantity": 3100, "price": 12.99, "orders": 8},
+          {"quantity": 0, "price": 0.0, "orders": 0},
+          {"quantity": 0, "price": 0.0, "orders": 0},
+          {"quantity": 0, "price": 0.0, "orders": 0}
+        ]
+      },
+      "timestamp": "2026-11-13T15:15:00+05:30",
+      "instrument_token": "NSE_EQ|INE669E01016",
+      "symbol": "IDEA",
+      "last_price": 12.97,
+      "volume": 312450000,
+      "average_price": 12.89,
+      "oi": 0,
+      "net_change": 0.16,
+      "total_buy_quantity": 452000,
+      "total_sell_quantity": 398000,
+      "lower_circuit_limit": 11.55,
+      "upper_circuit_limit": 14.05,
+      "last_trade_time": "1763027100000",
+      "oi_day_high": 0,
+      "oi_day_low": 0
+    }
+  }
+}

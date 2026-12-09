@@ -1,0 +1,61 @@
+[
+  {
+    "segment": "NSE_EQ",
+    "name": "VODAFONE IDEA LIMITED",
+    "exchange": "NSE",
+    "isin": "INE669E01016",
+    "instrument_type": "EQ",
+    "instrument_key": "NSE_EQ|INE669E01016",
+    "lot_size": 1,
+    "freeze_quantity": 100000.0,
+    "exchange_token": "14366",
+    "tick_size": 1.0,
+    "trading_symbol": "IDEA",
+    "short_name": "Vodafone Idea",
+    "security_type": "NORMAL"
+  },
+  {
+    "segment": "NSE_EQ",
+    "name": "RELIANCE INDUSTRIES LTD",
+    "exchange": "NSE",
+    "isin": "INE002A01018",
+    "instrument_type": "EQ",
+    "instrument_key": "NSE_EQ|INE002A01018",
+    "lot_size": 1,
+    "freeze_quantity": 100000.0,
+    "exchange_token": "2885",
+    "tick_size": 5.0,
+    "trading_symbol": "RELIANCE",
+    "short_name": "Reliance Industries",
+    "security_type": "NORMAL"
+  },
+  {
+    "segment": "NSE_FO",
+    "name": "NIFTY",
+    "exchange": "NSE",
+    "instrument_type": "FUT",
+    "instrument_key": "NSE_FO|43919",
+    "lot_size": 25,
+    "freeze_quantity": 1800.0,
+    "exchange_token": "43919",
+    "tick_size": 5.0,
+    "expiry": 1798137000000,
+    "trading_symbol": "NIFTY 24 DEC 26",
+    "underlying_symbol": "NIFTY",
+    "underlying_key": "NSE_INDEX|Nifty 50"
+  },
+  {
+    "segment": "MCX_FO",
+    "name": "GOLD MINI",
+    "exchange": "MCX",
+    "instrument_type": "FUT",
+    "instrument_key": "MCX_FO|432110",
+    "lot_size": 1,
+    "qty_multiplier": 100,
+    "freeze_quantity": 100.0,
+    "exchange_token": "432110",
+    "tick_size": 100.0,
+    "expiry": "2026-12-04",
+    "trading_symbol": "GOLDM26DECFUT"
+  }
+]

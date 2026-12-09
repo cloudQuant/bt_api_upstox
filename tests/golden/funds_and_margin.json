@@ -1,0 +1,23 @@
+{
+  "status": "success",
+  "data": {
+    "equity": {
+      "used_margin": 12500.50,
+      "payin_amount": 50000.00,
+      "span_margin": 8000.00,
+      "adhoc_margin": 0.00,
+      "notional_cash": 0.00,
+      "available_margin": 287499.50,
+      "exposure_margin": 4500.50
+    },
+    "commodity": {
+      "used_margin": 2500.00,
+      "payin_amount": 0.00,
+      "span_margin": 2500.00,
+      "adhoc_margin": 0.00,
+      "notional_cash": 0.00,
+      "available_margin": 47500.00,
+      "exposure_margin": 0.00
+    }
+  }
+}

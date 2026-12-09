@@ -1,0 +1,53 @@
+{
+  "status": "success",
+  "data": [
+    {
+      "exchange": "NSE",
+      "price": 12.90,
+      "product": "D",
+      "quantity": 100,
+      "status": "put order req received",
+      "tag": "upx-coid-001",
+      "validity": "DAY",
+      "average_price": 0.0,
+      "disclosed_quantity": 0,
+      "exchange_order_id": null,
+      "exchange_timestamp": null,
+      "instrument_token": "NSE_EQ|INE669E01016",
+      "is_amo": false,
+      "status_message": null,
+      "order_id": "240108010445130",
+      "order_request_id": "1",
+      "order_type": "LIMIT",
+      "parent_order_id": "NA",
+      "trading_symbol": "IDEA",
+      "order_timestamp": "2026-11-13 09:20:04",
+      "filled_quantity": 0,
+      "transaction_type": "BUY"
+    },
+    {
+      "exchange": "NSE",
+      "price": 12.90,
+      "product": "D",
+      "quantity": 100,
+      "status": "open",
+      "tag": "upx-coid-001",
+      "validity": "DAY",
+      "average_price": 0.0,
+      "disclosed_quantity": 0,
+      "exchange_order_id": "1100000000991101",
+      "exchange_timestamp": "2026-11-13 09:20:05",
+      "instrument_token": "NSE_EQ|INE669E01016",
+      "is_amo": false,
+      "status_message": null,
+      "order_id": "240108010445130",
+      "order_request_id": "1",
+      "order_type": "LIMIT",
+      "parent_order_id": "NA",
+      "trading_symbol": "IDEA",
+      "order_timestamp": "2026-11-13 09:20:05",
+      "filled_quantity": 0,
+      "transaction_type": "BUY"
+    }
+  ]
+}

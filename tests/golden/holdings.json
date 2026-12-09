@@ -1,0 +1,48 @@
+{
+  "status": "success",
+  "data": [
+    {
+      "isin": "INE002A01018",
+      "cnc_used_quantity": 0,
+      "collateral_type": "WC",
+      "company_name": "RELIANCE INDUSTRIES LTD",
+      "haircut": 0.15,
+      "product": "D",
+      "quantity": 8,
+      "t1_quantity": 2,
+      "trading_symbol": "RELIANCE",
+      "tradingsymbol": "RELIANCE",
+      "last_price": 1480.00,
+      "close_price": 1470.00,
+      "pnl": 300.00,
+      "day_change": 10.00,
+      "day_change_percentage": 0.68,
+      "instrument_token": "NSE_EQ|INE002A01018",
+      "average_price": 1450.00,
+      "collateral_quantity": 0,
+      "collateral_update_quantity": 0,
+      "exchange": "NSE"
+    },
+    {
+      "isin": "INE848E01016",
+      "cnc_used_quantity": 0,
+      "collateral_type": "WC",
+      "company_name": "NHPC LTD",
+      "haircut": 0.20,
+      "product": "D",
+      "quantity": 50,
+      "t1_quantity": 0,
+      "trading_symbol": "NHPC",
+      "last_price": 84.35,
+      "close_price": 83.50,
+      "pnl": 117.50,
+      "day_change": 0.85,
+      "day_change_percentage": 1.02,
+      "instrument_token": "NSE_EQ|INE848E01016",
+      "average_price": 82.00,
+      "collateral_quantity": 0,
+      "collateral_update_quantity": 0,
+      "exchange": "NSE"
+    }
+  ]
+}
