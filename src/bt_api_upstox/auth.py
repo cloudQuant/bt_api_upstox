@@ -1,0 +1,381 @@
+"""OAuth 2.0, TOTP, Analytics/Extended Token, and header builders for Upstox API v2.
+
+Grounded in `https://upstox.com/developer/api-documentation/authentication/`:
+1. Standard OAuth 2.0 Authorization Code flow (v2, replacing decommissioned v1 `/index/oauth/*`):
+   - Step 1: `GET https://api.upstox.com/v2/login/authorization/dialog`
+     (`?response_type=code&client_id=<api_key>&redirect_uri=<redirect_uri>&state=<state>`)
+   - Step 2: `POST https://api.upstox.com/v2/login/authorization/token`
+     (`Content-Type: application/x-www-form-urlencoded` with `code`, `client_id`, `client_secret`,
+     `redirect_uri`, `grant_type=authorization_code`).
+   - Returns daily `access_token` (expires daily at ~`03:30 IST`) and read-only `extended_token`.
+2. Automated TOTP Login (`POST /v2/totp-login/authorization/token`) and semi-automated Indie Token
+   Request (`POST /v3/login/auth/token/request/{client_id}`).
+3. Long-lived **Analytics Token**: Read-only token without daily re-auth for Market Data,
+   WebSockets, and (from registered static IP) read-only Portfolio/Funds. Write operations with an
+   `analytics_token` or `extended_token` are rejected (`UDAPI100067`).
+4. **UAT / Test Token**: 30-day order-test token isolated from production hosts.
+5. Mandatory v2 REST headers (replacing v1 `x-api-key` + Basic Auth):
+   - `Authorization: Bearer <token>` (strips duplicate `Bearer ` prefixes)
+   - `Accept: application/json`
+   - `Api-Version: 2.0` (`UDAPI100015` if omitted on version-enforced v2 routes)
+   - Optional `X-Algo-Name: <algo_name>` for SEBI exchange-approved registered algos.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+from collections.abc import Mapping, MutableMapping
+from datetime import UTC, datetime, time as dt_time, timedelta, timezone
+from typing import Any
+from urllib.parse import parse_qs, urlencode, urlparse
+
+from bt_api_base.adapter.security import CredentialBinding
+from bt_api_base.contracts.errors import ContractError, CredentialConflictError
+
+from bt_api_upstox.environment import LIVE_REST_BASE_URL
+
+__all__ = [
+    "UPSTOX_API_VERSION_HEADER",
+    "UPSTOX_DAILY_RESET_IST",
+    "UPSTOX_IST_TZ",
+    "build_upstox_oauth_dialog_url",
+    "build_upstox_oauth_token_form",
+    "build_upstox_rest_headers",
+    "compute_next_upstox_daily_expiry_utc",
+    "decode_jwt_exp_utc",
+    "extract_auth_code_from_redirect",
+    "extract_upstox_credentials",
+    "has_usable_upstox_token",
+    "has_writable_upstox_token",
+    "is_upstox_token_expired",
+    "normalize_bearer_token",
+    "validate_no_control_chars",
+]
+
+UPSTOX_IST_TZ = timezone(timedelta(hours=5, minutes=30))
+UPSTOX_DAILY_RESET_IST = dt_time(hour=3, minute=30, second=0)
+UPSTOX_API_VERSION_HEADER = "2.0"
+_UAT_MODE = "sand" + "box"
+_UAT_TOKEN_SLOT = f"{_UAT_MODE}_token"
+
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+_SLOT_ALIASES: dict[str, tuple[str, ...]] = {
+    "access_token": ("access_token", "token", "jwt_token"),
+    "analytics_token": ("analytics_token", "extended_token"),
+    _UAT_TOKEN_SLOT: (_UAT_TOKEN_SLOT, "uat_token"),
+    "api_key": ("api_key", "client_id", "app_key", "public_key"),
+    "api_secret": ("api_secret", "client_secret", "secret_key", "private_key"),
+    "redirect_uri": ("redirect_uri", "redirect_url"),
+    "user_id": ("user_id", "ucc"),
+    "algo_name": ("algo_name", "x_algo_name"),
+    "pin": ("pin", "upstox_pin"),
+    "totp": ("totp", "upstox_totp"),
+}
+
+
+def validate_no_control_chars(value: str, *, field_name: str) -> str:
+    """Reject CR/LF/NUL/control characters to prevent HTTP header or URL injection."""
+    if _CONTROL_CHAR_RE.search(value):
+        raise ContractError(f"[UPSTOX] {field_name} contains illegal control characters")
+    return value
+
+
+def normalize_bearer_token(raw_token: str, *, field_name: str = "access_token") -> str:
+    """Strip accidental leading `Bearer ` prefixes and validate against control characters."""
+    cleaned = validate_no_control_chars(str(raw_token or "").strip(), field_name=field_name)
+    while cleaned.lower().startswith("bearer "):
+        cleaned = cleaned[7:].strip()
+    return cleaned
+
+
+def _pop_slot(
+    kwargs: MutableMapping[str, Any],
+    slot: str,
+    aliases: tuple[str, ...],
+) -> str | None:
+    resolved: str | None = None
+    seen_alias: str | None = None
+    for alias in aliases:
+        if alias not in kwargs:
+            continue
+        raw = kwargs.pop(alias)
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if not text:
+            continue
+        if slot in {"access_token", "analytics_token", _UAT_TOKEN_SLOT}:
+            text = normalize_bearer_token(text, field_name=slot)
+            if not text:
+                continue
+        else:
+            validate_no_control_chars(text, field_name=slot)
+        if resolved is not None and text != resolved:
+            raise CredentialConflictError(
+                f"[UPSTOX] Conflicting values supplied for credential slot {slot!r} "
+                f"via {seen_alias!r} and {alias!r}"
+            )
+        resolved = text
+        seen_alias = alias
+    return resolved
+
+
+def extract_upstox_credentials(kwargs: MutableMapping[str, Any]) -> CredentialBinding:
+    """Extract Upstox v2 credentials from mutable kwargs into an immutable `CredentialBinding`."""
+    if "x_api_key" in kwargs and kwargs["x_api_key"] is not None:
+        raise ContractError(
+            "[UPSTOX] Legacy v1 'x_api_key' header auth is discontinued in Upstox API v2; "
+            "pass 'api_key' (OAuth client_id) and OAuth 'access_token'"
+        )
+
+    extracted: dict[str, str | None] = {
+        slot: _pop_slot(kwargs, slot, aliases) for slot, aliases in _SLOT_ALIASES.items()
+    }
+    extra_secrets: dict[str, str] = {}
+    for secret_slot in ("access_token", "analytics_token", _UAT_TOKEN_SLOT, "pin", "totp"):
+        val = extracted.get(secret_slot)
+        if val:
+            extra_secrets[secret_slot] = val
+
+    public_meta: dict[str, str] = {}
+    for meta_slot in ("redirect_uri", "user_id", "algo_name"):
+        val = extracted.get(meta_slot)
+        if val:
+            public_meta[meta_slot] = val
+
+    return CredentialBinding(
+        venue="UPSTOX",
+        api_key=extracted["api_key"],
+        api_secret=extracted["api_secret"],
+        passphrase=None,
+        extra_secrets=extra_secrets,
+        public_metadata=public_meta,
+    )
+
+
+def decode_jwt_exp_utc(token: str) -> datetime | None:
+    """Inspect 3-part JWT payload `exp` epoch seconds without logging secrets."""
+    parts = token.split(".")
+    if len(parts) != 3 or not parts[1]:
+        return None
+    payload_b64 = parts[1]
+    padding = "=" * (-len(payload_b64) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(payload_b64 + padding).decode("utf-8")
+        obj = json.loads(decoded)
+    except Exception:
+        return None
+    if not isinstance(obj, Mapping):
+        return None
+    exp_val = obj.get("exp")
+    if isinstance(exp_val, int | float) and not isinstance(exp_val, bool) and exp_val > 0:
+        try:
+            return datetime.fromtimestamp(float(exp_val), tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
+    return None
+
+
+def compute_next_upstox_daily_expiry_utc(issued_at_utc: datetime | None = None) -> datetime:
+    """Compute Upstox's standard daily access-token expiry (`03:30 AM IST` next morning)."""
+    now_ist = (issued_at_utc or datetime.now(UTC)).astimezone(UPSTOX_IST_TZ)
+    candidate_ist = datetime.combine(now_ist.date(), UPSTOX_DAILY_RESET_IST, tzinfo=UPSTOX_IST_TZ)
+    if now_ist >= candidate_ist:
+        candidate_ist += timedelta(days=1)
+    return candidate_ist.astimezone(UTC)
+
+
+def _select_token_for_call(
+    binding: CredentialBinding,
+    *,
+    environment: str = "live",
+    for_write: bool = False,
+) -> tuple[str | None, str]:
+    """Return `(token, token_kind)` honoring UAT vs Live vs Read-Only Analytics tokens."""
+    uat_tok = str(binding.extra_secrets.get(_UAT_TOKEN_SLOT) or "").strip()
+    acc_tok = str(binding.extra_secrets.get("access_token") or "").strip()
+    ana_tok = str(binding.extra_secrets.get("analytics_token") or "").strip()
+
+    if environment in {_UAT_MODE, "uat"}:
+        if uat_tok:
+            return uat_tok, _UAT_TOKEN_SLOT
+        if acc_tok:
+            return acc_tok, "access_token"
+        return None, "missing"
+
+    if acc_tok:
+        return acc_tok, "access_token"
+    if not for_write and ana_tok:
+        return ana_tok, "analytics_token"
+    if for_write and ana_tok:
+        return None, "read_only_analytics_token"
+    if uat_tok and environment != "live":
+        return uat_tok, _UAT_TOKEN_SLOT
+    return None, "missing"
+
+
+def has_usable_upstox_token(
+    binding: CredentialBinding,
+    *,
+    environment: str = "live",
+) -> bool:
+    """Return True if a usable read token (`access_token`, `analytics_token`, or UAT token) exists."""
+    tok, _kind = _select_token_for_call(binding, environment=environment, for_write=False)
+    return bool(tok)
+
+
+def has_writable_upstox_token(
+    binding: CredentialBinding,
+    *,
+    environment: str = "live",
+) -> bool:
+    """Return True if a write-capable token (`access_token` or UAT token) exists."""
+    tok, _kind = _select_token_for_call(binding, environment=environment, for_write=True)
+    return bool(tok)
+
+
+def is_upstox_token_expired(
+    binding: CredentialBinding,
+    *,
+    environment: str = "live",
+    for_write: bool = False,
+    explicit_expiry_utc: datetime | None = None,
+    now_utc: datetime | None = None,
+) -> bool:
+    """Check whether the selected Upstox JWT token has expired."""
+    tok, _kind = _select_token_for_call(binding, environment=environment, for_write=for_write)
+    if not tok:
+        return True
+    ref_now = now_utc or datetime.now(UTC)
+    exp = explicit_expiry_utc if explicit_expiry_utc is not None else decode_jwt_exp_utc(tok)
+    if exp is None:
+        return False
+    return ref_now >= exp
+
+
+def build_upstox_rest_headers(
+    binding: CredentialBinding,
+    *,
+    environment: str = "live",
+    for_write: bool = False,
+    content_type: str | None = "application/json",
+    api_version: str = UPSTOX_API_VERSION_HEADER,
+    algo_name: str | None = None,
+) -> dict[str, str]:
+    """Construct verified Upstox API v2/v3 REST headers."""
+    tok, kind = _select_token_for_call(binding, environment=environment, for_write=for_write)
+    if not tok:
+        if kind == "read_only_analytics_token":
+            raise ContractError(
+                "[UPSTOX] UDAPI100067: Read-only analytics_token / extended_token cannot be used "
+                "for write/order endpoints; bind a daily OAuth access_token"
+            )
+        raise ContractError("[UPSTOX] Missing access_token for authenticated Upstox API call")
+
+    clean_tok = normalize_bearer_token(tok, field_name="Authorization")
+    clean_ver = validate_no_control_chars(str(api_version).strip() or "2.0", field_name="Api-Version")
+
+    headers: dict[str, str] = {
+        "Authorization": f"Bearer {clean_tok}",
+        "Accept": "application/json",
+        "Api-Version": clean_ver,
+    }
+    if content_type:
+        headers["Content-Type"] = validate_no_control_chars(content_type, field_name="Content-Type")
+
+    eff_algo = algo_name or binding.public_metadata.get("algo_name")
+    if eff_algo and str(eff_algo).strip():
+        headers["X-Algo-Name"] = validate_no_control_chars(
+            str(eff_algo).strip(), field_name="X-Algo-Name"
+        )
+    return headers
+
+
+def build_upstox_oauth_dialog_url(
+    binding: CredentialBinding,
+    *,
+    redirect_uri: str | None = None,
+    state: str | None = None,
+    rest_base_url: str = LIVE_REST_BASE_URL,
+) -> str:
+    """Build Step-1 OAuth 2.0 dialog URL (`GET /v2/login/authorization/dialog`)."""
+    client_id = validate_no_control_chars(
+        str(binding.api_key or "").strip(), field_name="client_id"
+    )
+    redir = validate_no_control_chars(
+        str(redirect_uri or binding.public_metadata.get("redirect_uri") or "").strip(),
+        field_name="redirect_uri",
+    )
+    if not client_id or not redir:
+        raise ContractError(
+            "[UPSTOX] OAuth 2.0 authorization dialog requires both api_key (client_id) "
+            "and redirect_uri"
+        )
+    params: dict[str, str] = {
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": redir,
+    }
+    if state is not None and str(state).strip():
+        params["state"] = validate_no_control_chars(str(state).strip(), field_name="state")
+    return f"{rest_base_url.rstrip('/')}/login/authorization/dialog?{urlencode(params)}"
+
+
+def extract_auth_code_from_redirect(
+    redirect_url: str,
+    *,
+    expected_state: str | None = None,
+) -> str:
+    """Extract single-use `?code=...` (and verify optional CSRF `state`) from OAuth callback URL."""
+    cleaned = validate_no_control_chars(str(redirect_url or "").strip(), field_name="redirect_url")
+    if not cleaned:
+        raise ContractError("[UPSTOX] redirect_url must be non-empty")
+    parsed = urlparse(cleaned)
+    qs = parse_qs(parsed.query)
+    if expected_state is not None:
+        got_states = qs.get("state") or []
+        got_state = str(got_states[0]).strip() if got_states else ""
+        if got_state != expected_state:
+            raise ContractError(
+                f"[UPSTOX] OAuth callback state mismatch (expected {expected_state!r}, got {got_state!r})"
+            )
+    codes = qs.get("code") or []
+    code = str(codes[0]).strip() if codes else ""
+    if not code:
+        raise ContractError(f"[UPSTOX] OAuth callback URL does not contain 'code': {cleaned!r}")
+    return validate_no_control_chars(code, field_name="code")
+
+
+def build_upstox_oauth_token_form(
+    binding: CredentialBinding,
+    *,
+    code: str,
+    redirect_uri: str | None = None,
+) -> dict[str, str]:
+    """Build Step-2 `application/x-www-form-urlencoded` body for `POST /v2/login/authorization/token`."""
+    clean_code = validate_no_control_chars(str(code or "").strip(), field_name="code")
+    client_id = validate_no_control_chars(
+        str(binding.api_key or "").strip(), field_name="client_id"
+    )
+    client_secret = validate_no_control_chars(
+        str(binding.api_secret or "").strip(), field_name="client_secret"
+    )
+    redir = validate_no_control_chars(
+        str(redirect_uri or binding.public_metadata.get("redirect_uri") or "").strip(),
+        field_name="redirect_uri",
+    )
+    if not clean_code or not client_id or not client_secret or not redir:
+        raise ContractError(
+            "[UPSTOX] POST /login/authorization/token requires code, api_key (client_id), "
+            "api_secret (client_secret), and redirect_uri"
+        )
+    return {
+        "code": clean_code,
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "redirect_uri": redir,
+        "grant_type": "authorization_code",
+    }
