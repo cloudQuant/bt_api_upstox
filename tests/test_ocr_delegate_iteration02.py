@@ -1105,3 +1105,101 @@ def test_ocr08_borrowed_feed_ownership_lazy_bod_spec_fetch_and_placed_by_ucc_fil
         drv.close()
         assert borrowed_feed.is_closed is False
         assert borrowed_feed.is_connected() is True
+
+
+def test_ocr09_history_provider_borrowed_client_ownership_cred_guard_and_ist_chunk_boundary() -> (
+    None
+):
+    from datetime import UTC, datetime
+
+    import httpx
+    from bt_api_base.market_history_protocol import MarketHistoryRequest
+    from bt_api_base.market_protocol import MarketInstrumentKey, MarketSubscriptionKey
+
+    from bt_api_upstox.feeds.stock import UpstoxRequestDataStock
+    from bt_api_upstox.market_history_provider import (
+        UpstoxMarketHistoryProvider,
+        UpstoxMarketHistoryProviderError,
+    )
+
+    inst = MarketInstrumentKey(
+        provider="upstox",
+        venue="UPSTOX",
+        environment="live",
+        product_type="STK",
+        instrument_id="NSE_EQ|INE669E01016",
+        native_symbol="NSE_EQ|INE669E01016",
+    )
+    sub_key = MarketSubscriptionKey(
+        source_ref="upstox-api-v2",
+        entitlement_ref="upstox-market-data-v2",
+        instrument=inst,
+        channel="bar",
+        timeframe="1d",
+    )
+    req = MarketHistoryRequest(
+        key=sub_key,
+        start_time_utc="2026-11-12T18:30:00Z",
+        end_time_utc="2026-11-13T18:30:00Z",
+        limit=5,
+    )
+
+    # 1. Missing credentials rejected pre-wire (`wire_calls == 0`)
+    wire_calls = 0
+    seen_paths: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal wire_calls
+        wire_calls += 1
+        seen_paths.append(request.url.path)
+        return httpx.Response(
+            200,
+            json={
+                "status": "success",
+                "data": {
+                    "candles": [["2026-11-13T00:00:00+05:30", 12.8, 13.0, 12.7, 12.97, 10, 0]]
+                },
+            },
+        )
+
+    with UpstoxRequestDataStock(
+        environment="live",
+        transport=httpx.MockTransport(_handler),
+    ) as unauth_feed:
+        p_unauth = UpstoxMarketHistoryProvider(
+            unauth_feed,
+            utc_clock=lambda: datetime(2026, 11, 15, 0, 0, tzinfo=UTC),
+        )
+        with pytest.raises(UpstoxMarketHistoryProviderError) as exc_info:
+            p_unauth.fetch(req, timeout_seconds=10.0)
+        assert exc_info.value.code == "UPSTOX_HISTORY_REQUEST_FAILED"
+        assert wire_calls == 0
+
+    # 2. Borrowed `request_data` stays connected after `provider.close()`, while owned closes
+    with UpstoxRequestDataStock(
+        environment="live",
+        access_token="eyJ.live.tok",
+        transport=httpx.MockTransport(_handler),
+    ) as shared_feed:
+        p_borrowed = UpstoxMarketHistoryProvider(
+            shared_feed,
+            owns_request_data=False,
+            utc_clock=lambda: datetime(2026, 11, 15, 0, 0, tzinfo=UTC),
+        )
+        page = p_borrowed.fetch(req, timeout_seconds=10.0)
+        assert len(page.bars) == 1
+        assert seen_paths[0].endswith("/day/2026-11-14/2026-11-12")
+        p_borrowed.close()
+        assert shared_feed.is_closed is False
+        with pytest.raises(UpstoxMarketHistoryProviderError) as closed_exc:
+            p_borrowed.fetch(req, timeout_seconds=10.0)
+        assert closed_exc.value.code == "HISTORY_PROVIDER_CLOSED"
+
+    owned_feed = UpstoxRequestDataStock(
+        environment="live",
+        access_token="eyJ.live.tok",
+        transport=httpx.MockTransport(_handler),
+    )
+    p_owned = UpstoxMarketHistoryProvider(owned_feed, owns_request_data=True)
+    p_owned.close()
+    assert owned_feed.is_closed is True

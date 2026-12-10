@@ -86,12 +86,14 @@ class UpstoxMarketHistoryProvider:
         self,
         request_data: UpstoxRequestDataStock,
         *,
+        owns_request_data: bool = False,
         monotonic_clock: Callable[[], float] = time.monotonic,
         utc_clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         if not callable(getattr(request_data, "get_kline", None)):
             raise UpstoxMarketHistoryProviderError("UPSTOX_HISTORY_REQUEST_FAILED")
         self._request_data = request_data
+        self._owns_request_data = bool(owns_request_data)
         self._monotonic = monotonic_clock
         self._utc_clock = utc_clock
         self._closed = False
@@ -153,10 +155,15 @@ class UpstoxMarketHistoryProvider:
         if end > now:
             raise UpstoxMarketHistoryProviderError("UPSTOX_HISTORY_END_IN_FUTURE")
 
+        has_creds = getattr(self._request_data, "has_credentials", None)
+        if callable(has_creds) and not has_creds(for_write=False):
+            raise UpstoxMarketHistoryProviderError("UPSTOX_HISTORY_REQUEST_FAILED")
+
         today_ist = now.astimezone(UPSTOX_IST_TZ).strftime("%Y-%m-%d")
         deadline = self._monotonic() + timeout
         duration = timedelta(seconds=tf_spec.bar_duration_seconds)
-        max_chunk = timedelta(days=max(1, tf_spec.max_lookback_days - 1))
+        pad_days = max(2, (tf_spec.bar_duration_seconds // 86400) + 2)
+        max_chunk = timedelta(days=max(1, tf_spec.max_lookback_days - pad_days))
 
         found: dict[datetime, Any] = {}
         cursor = start
@@ -168,7 +175,7 @@ class UpstoxMarketHistoryProvider:
             if (deadline - self._monotonic()) <= 0:
                 break
             seg_end = min(cursor + max_chunk, end)
-            from_ist = cursor.astimezone(UPSTOX_IST_TZ).strftime("%Y-%m-%d")
+            from_ist = (cursor - duration).astimezone(UPSTOX_IST_TZ).strftime("%Y-%m-%d")
             to_ist = seg_end.astimezone(UPSTOX_IST_TZ).strftime("%Y-%m-%d")
             try:
                 resp = self._request_data.get_kline(
@@ -304,8 +311,9 @@ class UpstoxMarketHistoryProvider:
     def close(self) -> None:
         if self._closed:
             return
-        self._request_data.disconnect()
         self._closed = True
+        if self._owns_request_data:
+            self._request_data.disconnect()
 
 
 def register_upstox_market_history_provider(
