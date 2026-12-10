@@ -10,3 +10,9 @@ build/
 dist/
 .venv/
 venv/
+.env
+.env.*
+*.pem
+*.key
+*credentials*.json
+*token*.json

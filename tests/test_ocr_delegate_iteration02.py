@@ -1203,3 +1203,23 @@ def test_ocr09_history_provider_borrowed_client_ownership_cred_guard_and_ist_chu
     p_owned = UpstoxMarketHistoryProvider(owned_feed, owns_request_data=True)
     p_owned.close()
     assert owned_feed.is_closed is True
+
+
+def test_ocr10_license_file_gitignore_secret_patterns_and_clean_subprocess_env() -> None:
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent
+    license_path = repo_root / "LICENSE"
+    assert license_path.is_file()
+    license_text = license_path.read_text(encoding="utf-8")
+    assert "MIT License" in license_text
+    assert "cloudQuant" in license_text
+
+    gitignore_text = (repo_root / ".gitignore").read_text(encoding="utf-8")
+    for pattern in (".env", ".env.*", "*.pem", "*.key", "*credentials*.json", "*token*.json"):
+        assert pattern in gitignore_text
+
+    bhs_test_text = (repo_root / "tests" / "test_bhs_security_and_bugs.py").read_text(
+        encoding="utf-8"
+    )
+    assert 'not k.upper().startswith("UPSTOX_")' in bhs_test_text

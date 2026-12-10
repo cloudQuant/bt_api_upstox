@@ -159,12 +159,13 @@ def test_bhs02_lazy_top_level_imports_lazy_engines_context_managers_and_redactio
         "assert 'bt_api_upstox.feeds.stock' not in sys.modules; "
         "assert callable(bt_api_upstox.build_manifest)"
     )
+    clean_env = {k: v for k, v in os.environ.items() if not k.upper().startswith("UPSTOX_")}
     proc = subprocess.run(  # noqa: S603
         [sys.executable, "-c", code],
         check=True,
         capture_output=True,
         text=True,
-        env=dict(os.environ),
+        env=clean_env,
     )
     assert proc.returncode == 0
     for sym in bt_api_upstox.__all__:
