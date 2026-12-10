@@ -73,6 +73,7 @@ from bt_api_upstox.normalization import (
     resolve_upstox_order_quantity,
     to_decimal,
     validate_upstox_quantity_unit,
+    validate_upstox_sl_price_order,
 )
 from bt_api_upstox.symbol_codec import UpstoxSymbolCodec, is_commodity_lot_segment
 
@@ -825,6 +826,10 @@ class UpstoxDirectWriteProvider:
                     "UDAPI100038",
                     "SL order requires stop_price / trigger_price > 0",
                 )
+            assert request.price is not None
+            sl_err = validate_upstox_sl_price_order(request.side.value, request.price, trig_px)
+            if sl_err is not None:
+                return self._reject(grant, native_id, "UDAPI100038", sl_err)
         elif request.order_type == OrderType.STOP_MARKET:
             upx_otype = "SL-M"
             trig_px = (
@@ -1047,6 +1052,16 @@ class UpstoxDirectWriteProvider:
                 "UDAPI100038",
                 f"Amended {raw_otype} order requires trigger_price > 0",
             )
+        if raw_otype == "SL":
+            amend_side = (
+                prior.side.value
+                if prior is not None
+                else str(remote_row.get("transaction_type") or "").strip().upper()
+            )
+            if amend_side:
+                sl_err = validate_upstox_sl_price_order(amend_side, eff_price, eff_trig)
+                if sl_err is not None:
+                    return self._reject(grant, native_id, "UDAPI100038", sl_err)
 
         eff_qty = (
             request.new_quantity

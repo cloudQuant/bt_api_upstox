@@ -33,6 +33,7 @@ from bt_api_upstox.normalization import (
     normalize_upstox_timeframe,
     normalize_upstox_validity,
     to_decimal,
+    validate_upstox_sl_price_order,
 )
 from bt_api_upstox.symbol_codec import UpstoxSymbolCodec
 
@@ -678,6 +679,10 @@ class UpstoxRequestDataStock(UpstoxRequestData):
                 raise ContractError(
                     f"[UPSTOX] {otype} order requires trigger_price > 0, got {trigger_price!r}"
                 )
+            if otype == "SL":
+                sl_err = validate_upstox_sl_price_order(txn, px_dec, trig_dec)
+                if sl_err is not None:
+                    raise ContractError(f"[UPSTOX] {sl_err}")
         else:
             trig_dec = Decimal("0")
         clean_tag = derive_upstox_order_tag(tag) if tag else ""

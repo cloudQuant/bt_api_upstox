@@ -21,6 +21,8 @@ from bt_api_upstox.auth import UPSTOX_IST_TZ
 from bt_api_upstox.symbol_codec import is_commodity_lot_segment
 
 __all__ = [
+    "UPSTOX_MAX_DECIMAL_EXPONENT",
+    "UPSTOX_MAX_DECIMAL_TEXT_LEN",
     "UPSTOX_MAX_TAG_LEN",
     "UpstoxTimeframeSpec",
     "build_upstox_normalization_spec",
@@ -35,10 +37,14 @@ __all__ = [
     "parse_upstox_timestamp_utc",
     "resolve_upstox_order_quantity",
     "to_decimal",
+    "upstox_fill_sort_key",
     "validate_upstox_quantity_unit",
+    "validate_upstox_sl_price_order",
 ]
 
 UPSTOX_MAX_TAG_LEN = 40
+UPSTOX_MAX_DECIMAL_TEXT_LEN = 64
+UPSTOX_MAX_DECIMAL_EXPONENT = 28
 
 # Upstox `tag` field pattern: alphanumeric + `-` / `_`, max 40 chars
 _TAG_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
@@ -280,20 +286,50 @@ def derive_upstox_order_tag(
     return f"{prefix}-{digest}"
 
 
+def validate_upstox_sl_price_order(
+    side: str,
+    price: Decimal,
+    trigger_price: Decimal,
+) -> str | None:
+    """Validate NSE/BSE/MCX `SL` (`STOP_LIMIT`) directional limit-vs-trigger price ordering."""
+    norm_side = str(side or "").strip().upper()
+    if norm_side in {"BUY", "B"} and price < trigger_price:
+        return (
+            f"BUY SL (STOP_LIMIT) order requires limit price ({price}) >= "
+            f"trigger_price ({trigger_price})"
+        )
+    if norm_side in {"SELL", "S"} and price > trigger_price:
+        return (
+            f"SELL SL (STOP_LIMIT) order requires limit price ({price}) <= "
+            f"trigger_price ({trigger_price})"
+        )
+    return None
+
+
 def to_decimal(raw: Any, default: str | None = "0") -> Decimal:
-    """Safely convert numeric/string input into finite `Decimal` without binary float drift."""
+    """Safely convert numeric/string input into bounded finite `Decimal` (anti-exponent-bomb)."""
     if raw is None or isinstance(raw, bool):
         if default is None:
             raise ContractError(f"[UPSTOX] Expected finite numeric value, got {raw!r}")
         return Decimal(default)
     if isinstance(raw, Decimal):
-        if not raw.is_finite():
-            raise ContractError(f"[UPSTOX] Non-finite Decimal value: {raw!r}")
+        if not raw.is_finite() or (
+            raw != Decimal("0") and abs(raw.adjusted()) > UPSTOX_MAX_DECIMAL_EXPONENT
+        ):
+            if default is None:
+                raise ContractError(f"[UPSTOX] Out-of-bounds or non-finite Decimal: {raw!r}")
+            return Decimal(default)
         return raw
     text = repr(raw) if isinstance(raw, float) else str(raw).strip()
     if not text or text == "NA":
         if default is None:
             raise ContractError("[UPSTOX] Empty numeric string")
+        return Decimal(default)
+    if len(text) > UPSTOX_MAX_DECIMAL_TEXT_LEN:
+        if default is None:
+            raise ContractError(
+                f"[UPSTOX] Numeric lexeme exceeds {UPSTOX_MAX_DECIMAL_TEXT_LEN} chars"
+            )
         return Decimal(default)
     try:
         dec = Decimal(text)
@@ -301,9 +337,11 @@ def to_decimal(raw: Any, default: str | None = "0") -> Decimal:
         if default is None:
             raise ContractError(f"[UPSTOX] Invalid Decimal lexeme {raw!r}") from exc
         return Decimal(default)
-    if not dec.is_finite():
+    if not dec.is_finite() or (
+        dec != Decimal("0") and abs(dec.adjusted()) > UPSTOX_MAX_DECIMAL_EXPONENT
+    ):
         if default is None:
-            raise ContractError(f"[UPSTOX] Non-finite Decimal lexeme {raw!r}")
+            raise ContractError(f"[UPSTOX] Out-of-bounds or non-finite Decimal lexeme {raw!r}")
         return Decimal(default)
     return dec
 
@@ -399,6 +437,15 @@ def parse_upstox_fills_cursor(cursor: str | None) -> tuple[int, str]:
     return int(left), right.strip()
 
 
+_FILL_TOKEN_RE = re.compile(r"\d+|\D+")
+
+
+def upstox_fill_sort_key(fill_id: str) -> tuple[tuple[int, int | str], ...]:
+    """Natural alphanumeric sort key so `'100000000' > '50091509'` and `'OID:10' > 'OID:9'`."""
+    parts = _FILL_TOKEN_RE.findall(str(fill_id or "").strip())
+    return tuple((0, int(p)) if p.isdigit() else (1, p) for p in parts)
+
+
 def is_fill_after_cursor(
     *,
     exec_ms: int,
@@ -408,7 +455,10 @@ def is_fill_after_cursor(
 ) -> bool:
     if cursor_ms < 0:
         return True
-    return (exec_ms, fill_id) > (cursor_ms, cursor_fid)
+    return (exec_ms, upstox_fill_sort_key(fill_id)) > (
+        cursor_ms,
+        upstox_fill_sort_key(cursor_fid),
+    )
 
 
 def default_upstox_date_window(

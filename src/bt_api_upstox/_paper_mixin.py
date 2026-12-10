@@ -44,6 +44,7 @@ from bt_api_upstox.normalization import (
     resolve_upstox_order_quantity,
     to_decimal,
     validate_upstox_quantity_unit,
+    validate_upstox_sl_price_order,
 )
 from bt_api_upstox.symbol_codec import is_commodity_lot_segment
 
@@ -540,6 +541,19 @@ class UpstoxPaperExecutionMixin:
                         f"Stop trigger_price {cand_stop} not aligned to tick_size {spec.tick_size}"
                     ),
                 )
+            if request.order_type == OrderType.STOP_LIMIT and request.price is not None:
+                sl_err = validate_upstox_sl_price_order(
+                    request.side.value, request.price, cand_stop
+                )
+                if sl_err is not None:
+                    return WriteOutcome(
+                        status=WriteStatus.DEFINITE_REJECT,
+                        intent_id=grant.intent_id,
+                        route=self.descriptor.route_key,
+                        native_identity=native_id,
+                        error_code="UDAPI100038",
+                        error_message=sl_err,
+                    )
             stop_px = cand_stop
 
         with self._lock:
@@ -829,6 +843,20 @@ class UpstoxPaperExecutionMixin:
                         ),
                     )
                 new_ext["trigger_price"] = str(trig_dec)
+
+            if existing.order_type == OrderType.STOP_LIMIT and new_px is not None:
+                eff_trig = to_decimal(new_ext.get("trigger_price"), "0")
+                if eff_trig > Decimal("0"):
+                    sl_err = validate_upstox_sl_price_order(existing.side.value, new_px, eff_trig)
+                    if sl_err is not None:
+                        return WriteOutcome(
+                            status=WriteStatus.DEFINITE_REJECT,
+                            intent_id=grant.intent_id,
+                            route=self.descriptor.route_key,
+                            native_identity=native_id,
+                            error_code="UDAPI100038",
+                            error_message=sl_err,
+                        )
 
             # Atomic BUY margin check BEFORE mutating `_paper_locked_by_oid` or `bal`!
             if existing.side == OrderSide.BUY:

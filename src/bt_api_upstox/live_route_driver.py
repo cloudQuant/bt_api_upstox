@@ -90,6 +90,7 @@ from bt_api_upstox.normalization import (
     parse_upstox_fills_cursor,
     parse_upstox_timestamp_utc,
     to_decimal,
+    upstox_fill_sort_key,
 )
 from bt_api_upstox.symbol_codec import (
     UPSTOX_EXCHANGE_BY_SEGMENT,
@@ -1174,7 +1175,7 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
                 )
                 matching.append((exec_ms, snap))
 
-            matching.sort(key=lambda it: (it[0], it[1].fill_id))
+            matching.sort(key=lambda it: (it[0], upstox_fill_sort_key(it[1].fill_id)))
             fills_out = tuple(it[1] for it in matching)
             next_cur = f"{matching[-1][0]}:{matching[-1][1].fill_id}" if matching else cursor
             return fills_out, next_cur
@@ -1189,7 +1190,7 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
                     exec_ms=ms, fill_id=f.fill_id, cursor_ms=cur_ms, cursor_fid=cur_fid
                 ):
                     paper_matching.append((ms, f))
-        paper_matching.sort(key=lambda it: (it[0], it[1].fill_id))
+        paper_matching.sort(key=lambda it: (it[0], upstox_fill_sort_key(it[1].fill_id)))
         out_p = tuple(it[1] for it in paper_matching)
         next_p = (
             f"{paper_matching[-1][0]}:{paper_matching[-1][1].fill_id}" if paper_matching else cursor
