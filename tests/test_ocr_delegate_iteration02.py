@@ -244,3 +244,233 @@ def test_ocr02_decimal_exponent_bomb_natural_fill_cursor_and_sl_price_ordering()
         )
         assert p_out.status == WriteStatus.DEFINITE_REJECT
         assert p_out.error_code == "UDAPI100038"
+
+
+def test_ocr03_paper_short_margin_double_entry_escrow_duplicate_coid_and_ioc_cancel() -> None:
+    from datetime import UTC, datetime
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    from bt_api_base.contracts.models import (
+        CancelOrderRequest,
+        OrderLifecycleStatus,
+        OrderRequest,
+        OrderSide,
+        OrderType,
+        TickerSnapshot,
+        TimeInForce,
+    )
+    from bt_api_base.contracts.write_safety import (
+        WriteAdmissionGrant,
+        WriteOutcome,
+        WriteStatus,
+    )
+
+    from bt_api_upstox.live_route_driver import UpstoxLiveRouteDriver
+    from bt_api_upstox.manifest import build_manifest
+
+    manifest = build_manifest()
+    desc = manifest.routes["UPSTOX___STK"]
+
+    def _send(
+        drv: UpstoxLiveRouteDriver,
+        acct: str,
+        op: str,
+        req: object,
+        coid: str | None = None,
+    ) -> WriteOutcome:
+        nid = drv.reserve_native_identity(account_id=acct, client_order_id=coid)
+        grant = WriteAdmissionGrant(
+            intent_id=f"i-{nid.client_order_id}",
+            route="UPSTOX___STK",
+            session_generation=drv.current_session_generation(),
+            native_identity=nid,
+        )
+        return drv.send_single_write(grant, op, req)
+
+    # 1. Naked short exceeding free INR balance MUST reject with UDAPI1087 (no money printing!)
+    with UpstoxLiveRouteDriver(
+        manifest=manifest,
+        descriptor=desc,
+        route_config=SimpleNamespace(
+            account_id="P_SMALL",
+            environment="paper",
+            write_enabled=True,
+            options={"initial_equity_inr": "1000"},
+        ),
+    ) as small_drv:
+        rej = _send(
+            small_drv,
+            "P_SMALL",
+            "place_order",
+            OrderRequest(
+                symbol="NSE_EQ|INE002A01018",
+                side=OrderSide.SELL,
+                order_type=OrderType.MARKET,
+                quantity=Decimal("1000"),
+                quantity_unit="shares",
+            ),
+            coid="naked-short-1",
+        )
+        assert rej.status == WriteStatus.DEFINITE_REJECT
+        assert rej.error_code == "UDAPI1087"
+        assert small_drv.fetch_balances("P_SMALL")[0].available == Decimal("1000")
+
+    # 2. Double-entry short collateral + escrow, MTM equity, partial cover, and SHORT->LONG flip
+    with UpstoxLiveRouteDriver(
+        manifest=manifest,
+        descriptor=desc,
+        route_config=SimpleNamespace(
+            account_id="P_SHORT",
+            environment="paper",
+            write_enabled=True,
+            options={"initial_equity_inr": "200000"},
+        ),
+    ) as drv:
+        drv.seed_ticker(
+            TickerSnapshot(
+                route="UPSTOX___STK",
+                symbol="NSE_EQ|INE002A01018",
+                last_price=Decimal("1500.00"),
+                bid_price=Decimal("1500.00"),
+                ask_price=Decimal("1500.05"),
+                observed_at_utc=datetime(2026, 12, 10, 4, 0, tzinfo=UTC),
+            )
+        )
+        short_out = _send(
+            drv,
+            "P_SHORT",
+            "place_order",
+            OrderRequest(
+                symbol="NSE_EQ|INE002A01018",
+                side=OrderSide.SELL,
+                order_type=OrderType.MARKET,
+                quantity=Decimal("100"),
+                quantity_unit="shares",
+                client_order_id="short-open-1",
+            ),
+            coid="short-open-1",
+        )
+        assert short_out.status == WriteStatus.SENT
+        bal = drv.fetch_balances("P_SHORT")[0]
+        assert bal.available == Decimal("50000.00")
+        assert bal.locked == Decimal("300000.00")
+        summary = drv.get_account_summary("P_SHORT")
+        assert summary.equity == Decimal("200000.00")
+
+        # Price drops to 1450 -> +5000 unrealized short profit
+        drv.seed_ticker(
+            TickerSnapshot(
+                route="UPSTOX___STK",
+                symbol="NSE_EQ|INE002A01018",
+                last_price=Decimal("1450.00"),
+                bid_price=Decimal("1449.95"),
+                ask_price=Decimal("1450.00"),
+                observed_at_utc=datetime(2026, 12, 10, 4, 1, tzinfo=UTC),
+            )
+        )
+        assert drv.get_account_summary("P_SHORT").equity == Decimal("205000.00")
+
+        # Cover 60 shares @ 1450, then flip remaining 40 SHORT -> 20 LONG via BUY 60 @ 1450
+        cov1 = _send(
+            drv,
+            "P_SHORT",
+            "place_order",
+            OrderRequest(
+                symbol="NSE_EQ|INE002A01018",
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                quantity=Decimal("60"),
+                quantity_unit="shares",
+                client_order_id="short-cov-1",
+            ),
+            coid="short-cov-1",
+        )
+        assert cov1.status == WriteStatus.SENT
+        assert drv.get_account_summary("P_SHORT").equity == Decimal("205000.00")
+
+        flip_out = _send(
+            drv,
+            "P_SHORT",
+            "place_order",
+            OrderRequest(
+                symbol="NSE_EQ|INE002A01018",
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                quantity=Decimal("60"),
+                quantity_unit="shares",
+                client_order_id="short-flip-1",
+            ),
+            coid="short-flip-1",
+        )
+        assert flip_out.status == WriteStatus.SENT
+        pos = drv.fetch_positions("P_SHORT")
+        assert len(pos) == 1
+        assert pos[0].position_side == "LONG"
+        assert pos[0].quantity == Decimal("20")
+        assert drv.fetch_balances("P_SHORT")[0].locked == Decimal("0")
+        assert drv.get_account_summary("P_SHORT").equity == Decimal("205000.00")
+
+        # 3. Duplicate active `client_order_id` rejected; allowed after cancel
+        rest1 = _send(
+            drv,
+            "P_SHORT",
+            "place_order",
+            OrderRequest(
+                symbol="NSE_EQ|INE002A01018",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("5"),
+                quantity_unit="shares",
+                price=Decimal("1400.00"),
+                client_order_id="dup-coid-1",
+            ),
+            coid="dup-coid-1",
+        )
+        assert rest1.status == WriteStatus.SENT
+        dup_rej = _send(
+            drv,
+            "P_SHORT",
+            "place_order",
+            OrderRequest(
+                symbol="NSE_EQ|INE002A01018",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("5"),
+                quantity_unit="shares",
+                price=Decimal("1400.00"),
+                client_order_id="dup-coid-1",
+            ),
+            coid="dup-coid-1",
+        )
+        assert dup_rej.status == WriteStatus.DEFINITE_REJECT
+        assert dup_rej.error_code == "DUPLICATE_CLIENT_ORDER_ID"
+        can1 = _send(
+            drv,
+            "P_SHORT",
+            "cancel_order",
+            CancelOrderRequest(symbol="NSE_EQ|INE002A01018", client_order_id="dup-coid-1"),
+        )
+        assert can1.status == WriteStatus.SENT
+
+        # 4. Non-marketable `TimeInForce.IOC` cancels immediately and unlocks 100% of funds
+        ioc_out = _send(
+            drv,
+            "P_SHORT",
+            "place_order",
+            OrderRequest(
+                symbol="NSE_EQ|INE002A01018",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("1400.00"),
+                time_in_force=TimeInForce.IOC,
+                client_order_id="ioc-unfilled-1",
+            ),
+            coid="ioc-unfilled-1",
+        )
+        assert ioc_out.status == WriteStatus.SENT
+        assert ioc_out.order is not None
+        assert ioc_out.order.status == OrderLifecycleStatus.CANCELED
+        assert drv.fetch_balances("P_SHORT")[0].locked == Decimal("0")

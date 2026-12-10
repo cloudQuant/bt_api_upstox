@@ -6,7 +6,7 @@ IMPORTANT EVIDENCE BOUNDARY:
   `venue_extensions["simulated"] = True` so local paper state is never confused with real I/O.
 - Resting `LIMIT` / `STOP_LIMIT` / `STOP_MARKET` orders remain `OrderLifecycleStatus.OPEN` until
   triggered/crossed by an explicitly seeded BBO (`seed_ticker`), and tick/lot/tag/margin rules
-  match live Upstox API v2 invariants.
+  (including double-entry short collateral + short proceeds escrow) match live Upstox invariants.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ from bt_api_base.contracts.models import (
     OrderType,
     PositionSnapshot,
     TickerSnapshot,
+    TimeInForce,
 )
 from bt_api_base.contracts.plugins import RouteDescriptor
 from bt_api_base.contracts.write_safety import (
@@ -89,6 +90,7 @@ class UpstoxPaperExecutionMixin:
     _initial_inr: Decimal
     _paper_balances: dict[str, dict[str, Decimal]]
     _paper_locked_by_oid: dict[str, tuple[str, Decimal]]
+    _paper_short_escrow: dict[tuple[str, str], Decimal]
     _paper_orders: OrderedDict[str, OrderSnapshot]
     _paper_order_id_by_coid: dict[tuple[str, str], str]
     _paper_fills: list[FillSnapshot]
@@ -163,6 +165,82 @@ class UpstoxPaperExecutionMixin:
         bal["locked"] -= release
         bal["free"] += release
 
+    def _compute_paper_required_margin_locked(
+        self,
+        *,
+        account_id: str,
+        canon_symbol: str,
+        side: OrderSide,
+        spec: InstrumentSpec,
+        reserve_px: Decimal,
+        rem_qty: Decimal,
+        quantity_unit: str,
+        exclude_order_id: str | None = None,
+    ) -> Decimal:
+        """Compute cash margin required from `bal['free']` for BUY or uncovered SELL orders."""
+        if rem_qty <= Decimal("0") or reserve_px <= Decimal("0"):
+            return Decimal("0")
+        pos_key = (account_id, canon_symbol)
+        pos = self._paper_positions.get(pos_key)
+        signed_pos = Decimal("0")
+        if pos is not None and pos.quantity > Decimal("0"):
+            signed_pos = pos.quantity if pos.position_side != "SHORT" else -pos.quantity
+
+        if side == OrderSide.SELL:
+            long_qty = max(Decimal("0"), signed_pos)
+            other_sell_qty = sum(
+                (o.quantity - o.filled_quantity)
+                for o in self._paper_orders.values()
+                if o.account_id == account_id
+                and o.symbol == canon_symbol
+                and o.side == OrderSide.SELL
+                and o.status in ACTIVE_PAPER_STATUSES
+                and o.order_id != exclude_order_id
+            )
+            avail_covered = max(Decimal("0"), long_qty - other_sell_qty)
+            covered_qty = min(rem_qty, avail_covered)
+            uncovered_short_qty = rem_qty - covered_qty
+            if uncovered_short_qty <= Decimal("0"):
+                return Decimal("0")
+            return self._paper_notional_inr(
+                canon_symbol, spec, reserve_px, uncovered_short_qty, quantity_unit
+            )
+
+        # BUY order: existing SHORT escrow backs unencumbered short-covering quantity
+        short_qty = max(Decimal("0"), -signed_pos)
+        if short_qty <= Decimal("0"):
+            return self._paper_notional_inr(canon_symbol, spec, reserve_px, rem_qty, quantity_unit)
+
+        other_buy_qty = sum(
+            (o.quantity - o.filled_quantity)
+            for o in self._paper_orders.values()
+            if o.account_id == account_id
+            and o.symbol == canon_symbol
+            and o.side == OrderSide.BUY
+            and o.status in ACTIVE_PAPER_STATUSES
+            and o.order_id != exclude_order_id
+        )
+        avail_cover = max(Decimal("0"), short_qty - other_buy_qty)
+        cover_qty = min(rem_qty, avail_cover)
+        open_long_qty = rem_qty - cover_qty
+        total_escrow = self._paper_short_escrow.get(pos_key, Decimal("0"))
+        escrow_backing = (
+            (total_escrow * cover_qty / short_qty).quantize(Decimal("0.01"))
+            if cover_qty > Decimal("0")
+            else Decimal("0")
+        )
+        cover_cost = (
+            self._paper_notional_inr(canon_symbol, spec, reserve_px, cover_qty, quantity_unit)
+            if cover_qty > Decimal("0")
+            else Decimal("0")
+        )
+        open_cost = (
+            self._paper_notional_inr(canon_symbol, spec, reserve_px, open_long_qty, quantity_unit)
+            if open_long_qty > Decimal("0")
+            else Decimal("0")
+        )
+        return max(Decimal("0"), cover_cost - escrow_backing) + open_cost
+
     def _apply_paper_fill_locked(
         self,
         *,
@@ -174,21 +252,26 @@ class UpstoxPaperExecutionMixin:
         self._paper_seq += 1
         spec = self.get_instrument_spec(order.symbol)
         bal = self._ensure_paper_account_locked(order.account_id)
-        notional = self._paper_notional_inr(
-            order.symbol, spec, fill_price, fill_qty, order.quantity_unit
-        )
 
-        if order.side == OrderSide.BUY:
-            locked_entry = self._paper_locked_by_oid.pop(order.order_id, None)
-            if locked_entry is not None:
-                _acct, reserved = locked_entry
-                bal["locked"] = max(Decimal("0"), bal["locked"] - reserved)
-                bal["free"] += reserved - notional
+        # 1. Release proportional/full order-level margin lock back to `free` before settlement
+        rem_before = order.quantity - order.filled_quantity
+        locked_entry = self._paper_locked_by_oid.get(order.order_id)
+        if locked_entry is not None:
+            acct_id, reserved = locked_entry
+            if fill_qty >= rem_before or rem_before <= Decimal("0"):
+                self._paper_locked_by_oid.pop(order.order_id, None)
+                rel_amt = min(bal["locked"], reserved)
             else:
-                bal["free"] -= notional
-        else:
-            self._release_paper_order_lock_locked(order.order_id)
-            bal["free"] += notional
+                rel_amt = min(
+                    bal["locked"],
+                    (reserved * fill_qty / rem_before).quantize(Decimal("0.01")),
+                )
+                self._paper_locked_by_oid[order.order_id] = (
+                    acct_id,
+                    max(Decimal("0"), reserved - rel_amt),
+                )
+            bal["locked"] -= rel_amt
+            bal["free"] += rel_amt
 
         pos_key = (order.account_id, order.symbol)
         existing_pos = self._paper_positions.get(pos_key)
@@ -201,6 +284,49 @@ class UpstoxPaperExecutionMixin:
                 if existing_pos.position_side != "SHORT"
                 else -existing_pos.quantity
             )
+
+        # 2. Double-entry cash & short-escrow settlement (supports close, open, and flip)
+        if order.side == OrderSide.SELL:
+            close_long_qty = min(fill_qty, max(Decimal("0"), signed_existing))
+            open_short_qty = fill_qty - close_long_qty
+            if close_long_qty > Decimal("0"):
+                bal["free"] += self._paper_notional_inr(
+                    order.symbol, spec, fill_price, close_long_qty, order.quantity_unit
+                )
+            if open_short_qty > Decimal("0"):
+                short_notional = self._paper_notional_inr(
+                    order.symbol, spec, fill_price, open_short_qty, order.quantity_unit
+                )
+                bal["free"] -= short_notional
+                escrow_add = short_notional * Decimal("2")
+                bal["locked"] += escrow_add
+                self._paper_short_escrow[pos_key] = (
+                    self._paper_short_escrow.get(pos_key, Decimal("0")) + escrow_add
+                )
+        else:
+            existing_short_qty = max(Decimal("0"), -signed_existing)
+            cover_short_qty = min(fill_qty, existing_short_qty)
+            open_long_qty = fill_qty - cover_short_qty
+            if cover_short_qty > Decimal("0"):
+                cover_cost = self._paper_notional_inr(
+                    order.symbol, spec, fill_price, cover_short_qty, order.quantity_unit
+                )
+                if cover_short_qty >= existing_short_qty:
+                    escrow_rel = self._paper_short_escrow.pop(pos_key, Decimal("0"))
+                else:
+                    tot_esc = self._paper_short_escrow.get(pos_key, Decimal("0"))
+                    escrow_rel = (tot_esc * cover_short_qty / existing_short_qty).quantize(
+                        Decimal("0.01")
+                    )
+                    self._paper_short_escrow[pos_key] = max(Decimal("0"), tot_esc - escrow_rel)
+                actual_lock_rel = min(bal["locked"], escrow_rel)
+                bal["locked"] -= actual_lock_rel
+                bal["free"] += actual_lock_rel - cover_cost
+            if open_long_qty > Decimal("0"):
+                bal["free"] -= self._paper_notional_inr(
+                    order.symbol, spec, fill_price, open_long_qty, order.quantity_unit
+                )
+
         delta = fill_qty if order.side == OrderSide.BUY else -fill_qty
         new_signed = signed_existing + delta
 
@@ -242,7 +368,10 @@ class UpstoxPaperExecutionMixin:
         )
         if new_signed == Decimal("0"):
             self._paper_positions.pop(pos_key, None)
+            self._paper_short_escrow.pop(pos_key, None)
         else:
+            if new_side == "LONG":
+                self._paper_short_escrow.pop(pos_key, None)
             self._paper_positions[pos_key] = pos_snap
 
         total_filled = order.filled_quantity + fill_qty
@@ -557,11 +686,22 @@ class UpstoxPaperExecutionMixin:
             stop_px = cand_stop
 
         with self._lock:
-            self._paper_seq += 1
-            oid = f"PAPER-{self._paper_seq:08d}"
-            now_utc = datetime.now(UTC)
-            bal = self._ensure_paper_account_locked(native_id.account_id)
+            existing_oid = self._paper_order_id_by_coid.get((native_id.account_id, coid))
+            if existing_oid is not None:
+                existing_ord = self._paper_orders.get(existing_oid)
+                if existing_ord is not None and existing_ord.status in ACTIVE_PAPER_STATUSES:
+                    return WriteOutcome(
+                        status=WriteStatus.DEFINITE_REJECT,
+                        intent_id=grant.intent_id,
+                        route=self.descriptor.route_key,
+                        native_identity=native_id,
+                        error_code="DUPLICATE_CLIENT_ORDER_ID",
+                        error_message=(
+                            f"Active paper order already exists for client_order_id={coid!r}"
+                        ),
+                    )
 
+            bal = self._ensure_paper_account_locked(native_id.account_id)
             seeded_tk = self._tickers.get(canon)
             mkt_ref_px = (
                 (seeded_tk.ask_price if request.side == OrderSide.BUY else seeded_tk.bid_price)
@@ -574,9 +714,16 @@ class UpstoxPaperExecutionMixin:
                 if (request.price is not None and request.price > Decimal("0"))
                 else (stop_px if stop_px is not None else mkt_ref_px)
             )
-            if request.side == OrderSide.BUY and reserve_px is not None:
-                required = self._paper_notional_inr(
-                    canon, spec, reserve_px, eff_units, request.quantity_unit
+            required = Decimal("0")
+            if reserve_px is not None:
+                required = self._compute_paper_required_margin_locked(
+                    account_id=native_id.account_id,
+                    canon_symbol=canon,
+                    side=request.side,
+                    spec=spec,
+                    reserve_px=reserve_px,
+                    rem_qty=eff_units,
+                    quantity_unit=request.quantity_unit,
                 )
                 if bal["free"] < required:
                     return WriteOutcome(
@@ -586,18 +733,25 @@ class UpstoxPaperExecutionMixin:
                         native_identity=native_id,
                         error_code="UDAPI1087",
                         error_message=(
-                            f"Insufficient paper INR balance: free={bal['free']} < {required}"
+                            f"Insufficient paper INR margin: free={bal['free']} < {required}"
                         ),
                     )
+
+            self._paper_seq += 1
+            oid = f"PAPER-{self._paper_seq:08d}"
+            now_utc = datetime.now(UTC)
+            if required > Decimal("0"):
                 bal["free"] -= required
                 bal["locked"] += required
                 self._paper_locked_by_oid[oid] = (native_id.account_id, required)
 
+            validity_str = "IOC" if request.time_in_force == TimeInForce.IOC else "DAY"
             snap_ext: dict[str, Any] = {
                 "exchange": "UPSTOX",
                 "execution_backend": "local_paper",
                 "simulated": True,
                 "tag": tag_str,
+                "validity": validity_str,
             }
             if stop_px is not None:
                 snap_ext["trigger_price"] = str(stop_px)
@@ -638,6 +792,31 @@ class UpstoxPaperExecutionMixin:
                 )
             elif seeded_tk is not None:
                 snap, fill_ev = self._try_match_single_paper_order_locked(snap, seeded_tk)
+
+            # IOC semantics: cancel any remaining unfilled portion immediately and release lock
+            if request.time_in_force == TimeInForce.IOC and snap.status in ACTIVE_PAPER_STATUSES:
+                self._release_paper_order_lock_locked(oid)
+                snap = OrderSnapshot(
+                    route=snap.route,
+                    account_id=snap.account_id,
+                    symbol=snap.symbol,
+                    order_id=snap.order_id,
+                    client_order_id=snap.client_order_id,
+                    side=snap.side,
+                    order_type=snap.order_type,
+                    status=OrderLifecycleStatus.CANCELED,
+                    quantity=snap.quantity,
+                    filled_quantity=snap.filled_quantity,
+                    quantity_unit=snap.quantity_unit,
+                    price=snap.price,
+                    avg_fill_price=snap.avg_fill_price,
+                    position_effect=snap.position_effect,
+                    strategy_id=snap.strategy_id,
+                    updated_at_utc=now_utc,
+                    venue_extensions=dict(snap.venue_extensions),
+                )
+                self._paper_orders[oid] = snap
+
             self._prune_paper_history_locked()
 
         if fill_ev is not None:
@@ -858,44 +1037,52 @@ class UpstoxPaperExecutionMixin:
                             error_message=sl_err,
                         )
 
-            # Atomic BUY margin check BEFORE mutating `_paper_locked_by_oid` or `bal`!
-            if existing.side == OrderSide.BUY:
-                seeded_tk = self._tickers.get(existing.symbol)
-                fallback_px = (
-                    (seeded_tk.ask_price or seeded_tk.last_price)
-                    if seeded_tk is not None
-                    else Decimal(DEFAULT_PAPER_REF_PRICES_INR.get(existing.symbol, "100.00"))
+            # Atomic BUY & uncovered SELL margin check BEFORE mutating locks or balance
+            seeded_tk = self._tickers.get(existing.symbol)
+            fallback_px = (
+                (seeded_tk.ask_price if existing.side == OrderSide.BUY else seeded_tk.bid_price)
+                or seeded_tk.last_price
+                if seeded_tk is not None
+                else Decimal(DEFAULT_PAPER_REF_PRICES_INR.get(existing.symbol, "100.00"))
+            )
+            trig_fallback = (
+                to_decimal(new_ext.get("trigger_price"), "0")
+                if new_ext.get("trigger_price") is not None
+                else Decimal("0")
+            )
+            reserve_px = (
+                new_px
+                if (new_px is not None and new_px > Decimal("0"))
+                else (trig_fallback if trig_fallback > Decimal("0") else fallback_px)
+            )
+            if reserve_px is not None:
+                rem_qty = new_qty - existing.filled_quantity
+                required = self._compute_paper_required_margin_locked(
+                    account_id=existing.account_id,
+                    canon_symbol=existing.symbol,
+                    side=existing.side,
+                    spec=spec,
+                    reserve_px=reserve_px,
+                    rem_qty=rem_qty,
+                    quantity_unit=existing.quantity_unit,
+                    exclude_order_id=existing.order_id,
                 )
-                trig_fallback = (
-                    to_decimal(new_ext.get("trigger_price"), "0")
-                    if new_ext.get("trigger_price") is not None
-                    else Decimal("0")
+                bal = self._ensure_paper_account_locked(existing.account_id)
+                old_entry = self._paper_locked_by_oid.get(existing.order_id)
+                old_reserved = (
+                    min(bal["locked"], old_entry[1]) if old_entry is not None else Decimal("0")
                 )
-                reserve_px = (
-                    new_px
-                    if (new_px is not None and new_px > Decimal("0"))
-                    else (trig_fallback if trig_fallback > Decimal("0") else fallback_px)
-                )
-                if reserve_px is not None:
-                    rem_qty = new_qty - existing.filled_quantity
-                    required = self._paper_notional_inr(
-                        existing.symbol, spec, reserve_px, rem_qty, existing.quantity_unit
+                if (bal["free"] + old_reserved) < required:
+                    return WriteOutcome(
+                        status=WriteStatus.DEFINITE_REJECT,
+                        intent_id=grant.intent_id,
+                        route=self.descriptor.route_key,
+                        native_identity=native_id,
+                        error_code="UDAPI1087",
+                        error_message="Insufficient paper INR margin for amended order",
                     )
-                    bal = self._ensure_paper_account_locked(existing.account_id)
-                    old_entry = self._paper_locked_by_oid.get(existing.order_id)
-                    old_reserved = (
-                        min(bal["locked"], old_entry[1]) if old_entry is not None else Decimal("0")
-                    )
-                    if (bal["free"] + old_reserved) < required:
-                        return WriteOutcome(
-                            status=WriteStatus.DEFINITE_REJECT,
-                            intent_id=grant.intent_id,
-                            route=self.descriptor.route_key,
-                            native_identity=native_id,
-                            error_code="UDAPI1087",
-                            error_message="Insufficient paper INR balance for amended order",
-                        )
-                    self._release_paper_order_lock_locked(existing.order_id)
+                self._release_paper_order_lock_locked(existing.order_id)
+                if required > Decimal("0"):
                     bal["free"] -= required
                     bal["locked"] += required
                     self._paper_locked_by_oid[existing.order_id] = (existing.account_id, required)
@@ -920,7 +1107,6 @@ class UpstoxPaperExecutionMixin:
                 venue_extensions=new_ext,
             )
             self._paper_orders[amended.order_id] = amended
-            seeded_tk = self._tickers.get(existing.symbol)
             if seeded_tk is not None:
                 amended, fill_ev = self._try_match_single_paper_order_locked(amended, seeded_tk)
 

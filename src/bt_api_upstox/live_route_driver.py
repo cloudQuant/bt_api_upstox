@@ -49,6 +49,7 @@ from bt_api_base.contracts.models import (
     OrderSnapshot,
     PositionSnapshot,
     TickerSnapshot,
+    TimeInForce,
 )
 from bt_api_base.contracts.plugins import RouteDescriptor, VenuePluginManifest
 from bt_api_base.contracts.write_safety import (
@@ -267,6 +268,7 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
         self._paper_balances: dict[str, dict[str, Decimal]] = {}
         self._ensure_paper_account_locked(self._account_id)
         self._paper_locked_by_oid: dict[str, tuple[str, Decimal]] = {}
+        self._paper_short_escrow: dict[tuple[str, str], Decimal] = {}
         self._paper_orders: OrderedDict[str, OrderSnapshot] = OrderedDict()
         self._paper_order_id_by_coid: dict[tuple[str, str], str] = {}
         self._paper_fills: list[FillSnapshot] = []
@@ -487,6 +489,7 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
         self._ensure_open()
         with self._lock:
             self._paper_positions.clear()
+            self._paper_short_escrow.clear()
             for p in positions:
                 acct = p.account_id or self._account_id
                 canon = self.canonical_symbol(p.symbol)
@@ -504,6 +507,23 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
                     observed_at_utc=p.observed_at_utc,
                     venue_extensions=dict(p.venue_extensions),
                 )
+                if (
+                    p.position_side == "SHORT"
+                    and p.quantity > Decimal("0")
+                    and p.avg_entry_price is not None
+                    and p.avg_entry_price > Decimal("0")
+                ):
+                    bal = self._ensure_paper_account_locked(acct)
+                    spec = self._specs.get(canon)
+                    mult = (
+                        self._paper_unit_multiplier(canon, spec, p.quantity_unit)
+                        if spec is not None
+                        else Decimal("1")
+                    )
+                    est_escrow = (p.avg_entry_price * p.quantity * mult * Decimal("2")).quantize(
+                        Decimal("0.01")
+                    )
+                    self._paper_short_escrow[(acct, canon)] = min(bal["locked"], est_escrow)
 
     # ------------------------------------------------------------------
     # DirectWriteProviderPort (4 methods)
@@ -554,6 +574,10 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
         if operation == "place_order":
             if not isinstance(request, OrderRequest):
                 raise ContractError("[UPSTOX___STK] place_order requires OrderRequest")
+            if request.time_in_force == TimeInForce.FOK:
+                raise CapabilityNotSupportedError(
+                    "[UPSTOX___STK] Official Upstox v2 validity supports DAY and IOC only"
+                )
             native_id = grant.consume(expected_generation=self.current_session_generation())
             return self._paper_place_order(grant, native_id, request)
         if operation == "amend_order":
