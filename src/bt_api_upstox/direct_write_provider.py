@@ -204,6 +204,7 @@ def project_upstox_order_snapshot(
     fallback_price: Decimal | None = None,
     fallback_filled_qty: Decimal | None = None,
     fallback_avg_fill_price: Decimal | None = None,
+    fallback_disclosed_qty: int | None = None,
     position_effect: PositionEffect = PositionEffect.AUTO,
     force_status: OrderLifecycleStatus | None = None,
     is_place_ack: bool = False,
@@ -301,6 +302,10 @@ def project_upstox_order_snapshot(
         extensions["product"] = str(row["product"]).strip().upper()
     if row.get("validity"):
         extensions["validity"] = str(row["validity"]).strip().upper()
+    if row.get("disclosed_quantity") is not None:
+        extensions["disclosed_quantity"] = int(to_decimal(row.get("disclosed_quantity"), "0"))
+    elif fallback_disclosed_qty is not None and fallback_disclosed_qty > 0:
+        extensions["disclosed_quantity"] = fallback_disclosed_qty
     if tag_val:
         extensions["tag"] = tag_val
     if row.get("exchange_order_id"):
@@ -731,30 +736,30 @@ class UpstoxDirectWriteProvider:
             )
         return disc_int
 
-    def _resolve_order_id_from_tag(
+    def _resolve_order_row_from_tag(
         self,
         client_order_id: str | None,
         *,
         account_id: str,
         symbol: str,
-    ) -> str | None:
+    ) -> tuple[str | None, Mapping[str, Any]]:
         if not client_order_id:
-            return None
+            return None, {}
         local_oid = self.lookup_venue_order_id(client_order_id, account_id=account_id)
         if local_oid is not None:
-            return local_oid
+            return local_oid, {}
         tag = derive_upstox_order_tag(client_order_id)
         if not tag:
-            return None
+            return None, {}
         try:
             resp = self._feed.get_order_history(tag=tag, symbol=symbol)
             raw = resp.get_input_data()
             if isinstance(raw, Mapping) and is_upstox_payload_error(raw):
-                return None
+                return None, {}
             row = extract_upstox_order_row(raw)
-            return _clean_id(row.get("order_id"))
+            return _clean_id(row.get("order_id")), row
         except Exception:
-            return None
+            return None, {}
 
     def _send_place_order(
         self,
@@ -791,6 +796,21 @@ class UpstoxDirectWriteProvider:
             )
         except (CapabilityNotSupportedError, ContractError) as exc:
             return self._reject(grant, native_id, "UDAPI100038", exc)
+
+        existing_active = self.lookup_tracked_order(
+            client_order_id=coid,
+            account_id=native_id.account_id,
+        )
+        if existing_active is not None and existing_active.status in _ACTIVE_STATUSES:
+            return self._reject(
+                grant,
+                native_id,
+                "DUPLICATE_CLIENT_ORDER_ID",
+                (
+                    f"Active order {existing_active.order_id} already exists for "
+                    f"client_order_id={coid!r}"
+                ),
+            )
 
         if request.order_type in {OrderType.LIMIT, OrderType.STOP_LIMIT}:
             if request.price is None or request.price <= Decimal("0"):
@@ -937,6 +957,7 @@ class UpstoxDirectWriteProvider:
             fallback_quantity_unit=request.quantity_unit,
             fallback_price=request.price,
             fallback_filled_qty=Decimal("0"),
+            fallback_disclosed_qty=disc_qty,
             position_effect=request.position_effect,
             is_place_ack=True,
         )
@@ -973,9 +994,14 @@ class UpstoxDirectWriteProvider:
         except ContractError as exc:
             return self._reject(grant, native_id, "UDAPI100038", exc)
 
-        target_oid = _clean_id(request.order_id) or self._resolve_order_id_from_tag(
-            request.client_order_id, account_id=native_id.account_id, symbol=canon_sym
-        )
+        explicit_oid = _clean_id(request.order_id)
+        tag_oid: str | None = None
+        tag_row: Mapping[str, Any] = {}
+        if explicit_oid is None:
+            tag_oid, tag_row = self._resolve_order_row_from_tag(
+                request.client_order_id, account_id=native_id.account_id, symbol=canon_sym
+            )
+        target_oid = explicit_oid or tag_oid
         if target_oid is None:
             return self._reject(
                 grant,
@@ -989,21 +1015,73 @@ class UpstoxDirectWriteProvider:
             client_order_id=request.client_order_id,
             account_id=native_id.account_id,
         )
-        if prior is not None and canon_sym != prior.symbol:
-            return self._reject(
-                grant,
-                native_id,
-                "ORDER_SYMBOL_MISMATCH",
-                f"Amend symbol {canon_sym!r} != tracked order symbol {prior.symbol!r}",
-            )
-        remote_row: Mapping[str, Any] = {}
-        if prior is None:
+        if prior is not None:
+            if canon_sym != prior.symbol:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "ORDER_SYMBOL_MISMATCH",
+                    f"Amend symbol {canon_sym!r} != tracked order symbol {prior.symbol!r}",
+                )
+            if prior.status not in _ACTIVE_STATUSES:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "UDAPI1250",
+                    f"Order {target_oid} is already in terminal state {prior.status.value}",
+                )
+            if request.quantity_unit is not None and request.quantity_unit != prior.quantity_unit:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "UDAPI100038",
+                    "Cannot change quantity_unit during amend_order",
+                )
+
+        remote_row: Mapping[str, Any] = (
+            tag_row if (_clean_id(tag_row.get("order_id")) == target_oid) else {}
+        )
+        if prior is None and not remote_row:
             with contextlib.suppress(Exception):
                 detail_raw = self._feed.get_order_details(
                     target_oid, symbol=canon_sym
                 ).get_input_data()
                 if not is_upstox_payload_error(detail_raw):
-                    remote_row = extract_upstox_order_row(detail_raw, target_order_id=target_oid)
+                    cand_row = extract_upstox_order_row(detail_raw, target_order_id=target_oid)
+                    if _clean_id(cand_row.get("order_id")) in {None, target_oid}:
+                        remote_row = cand_row
+
+        if remote_row:
+            rem_ikey = str(
+                remote_row.get("instrument_key") or remote_row.get("instrument_token") or ""
+            ).strip()
+            if rem_ikey and "|" in rem_ikey:
+                with contextlib.suppress(Exception):
+                    rem_canon = self._codec.to_canonical_symbol(rem_ikey)
+                    if rem_canon != canon_sym:
+                        return self._reject(
+                            grant,
+                            native_id,
+                            "ORDER_SYMBOL_MISMATCH",
+                            f"Amend symbol {canon_sym!r} != remote order symbol {rem_canon!r}",
+                        )
+            if remote_row.get("status") is not None:
+                rem_filled_check = to_decimal(
+                    remote_row.get("filled_quantity", remote_row.get("traded_quantity", "0")), "0"
+                )
+                rem_orig_check = to_decimal(remote_row.get("quantity"), "0")
+                rem_status = map_upstox_lifecycle_status(
+                    remote_row.get("status"),
+                    filled_qty=rem_filled_check,
+                    orig_qty=rem_orig_check,
+                )
+                if rem_status not in _ACTIVE_STATUSES:
+                    return self._reject(
+                        grant,
+                        native_id,
+                        "UDAPI1250",
+                        f"Order {target_oid} is already in terminal state {rem_status.value}",
+                    )
 
         ext = request.venue_extensions
         raw_otype_in = (
@@ -1095,11 +1173,38 @@ class UpstoxDirectWriteProvider:
             wire_qty, snap_qty = resolve_upstox_order_quantity(
                 dummy_req, spec, canonical_symbol=canon_sym
             )
-            disc_qty = self._parse_disclosed_quantity(
-                ext.get("disclosed_quantity", 0), wire_qty=wire_qty
-            )
+            if ext.get("disclosed_quantity") is not None:
+                disc_qty = self._parse_disclosed_quantity(
+                    ext.get("disclosed_quantity"), wire_qty=wire_qty
+                )
+            else:
+                prev_disc_raw = remote_row.get(
+                    "disclosed_quantity",
+                    prior.venue_extensions.get("disclosed_quantity", 0) if prior is not None else 0,
+                )
+                prev_disc = max(0, int(to_decimal(prev_disc_raw, "0")))
+                disc_qty = min(prev_disc, wire_qty)
         except ContractError as exc:
             return self._reject(grant, native_id, "UDAPI100038", exc)
+
+        if prior is not None and snap_qty <= prior.filled_quantity:
+            return self._reject(
+                grant,
+                native_id,
+                "UDAPI100038",
+                f"Amended quantity {snap_qty} must exceed filled_quantity {prior.filled_quantity}",
+            )
+        if remote_row:
+            rem_filled = to_decimal(
+                remote_row.get("filled_quantity", remote_row.get("traded_quantity", "0")), "0"
+            )
+            if Decimal(wire_qty) <= rem_filled:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "UDAPI100038",
+                    f"Amended quantity {wire_qty} must exceed filled_quantity {rem_filled}",
+                )
 
         px_err = self._validate_price_against_spec(
             eff_price if raw_otype in {"LIMIT", "SL"} else None,
@@ -1179,6 +1284,7 @@ class UpstoxDirectWriteProvider:
             fallback_price=eff_price,
             fallback_filled_qty=prior.filled_quantity if prior is not None else Decimal("0"),
             fallback_avg_fill_price=prior.avg_fill_price if prior is not None else None,
+            fallback_disclosed_qty=disc_qty,
             position_effect=prior.position_effect if prior is not None else PositionEffect.AUTO,
             is_place_ack=False,
         )
@@ -1210,11 +1316,16 @@ class UpstoxDirectWriteProvider:
             except ContractError as exc:
                 return self._reject(grant, native_id, "UDAPI100038", exc)
 
-        target_oid = _clean_id(request.order_id) or self._resolve_order_id_from_tag(
-            request.client_order_id,
-            account_id=native_id.account_id,
-            symbol=canon_sym or "NSE_EQ|INE669E01016",
-        )
+        explicit_oid = _clean_id(request.order_id)
+        tag_oid: str | None = None
+        tag_row: Mapping[str, Any] = {}
+        if explicit_oid is None:
+            tag_oid, tag_row = self._resolve_order_row_from_tag(
+                request.client_order_id,
+                account_id=native_id.account_id,
+                symbol=canon_sym,
+            )
+        target_oid = explicit_oid or tag_oid
         if target_oid is None:
             return self._reject(
                 grant,
@@ -1228,19 +1339,83 @@ class UpstoxDirectWriteProvider:
             client_order_id=request.client_order_id,
             account_id=native_id.account_id,
         )
-        if prior is not None and canon_sym and canon_sym != prior.symbol:
+        if prior is not None:
+            if canon_sym and canon_sym != prior.symbol:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "ORDER_SYMBOL_MISMATCH",
+                    f"Cancel symbol {canon_sym!r} != tracked order symbol {prior.symbol!r}",
+                )
+            if prior.status not in _ACTIVE_STATUSES:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "UDAPI1250",
+                    f"Order {target_oid} is already in terminal state {prior.status.value}",
+                )
+
+        remote_row: Mapping[str, Any] = (
+            tag_row if (_clean_id(tag_row.get("order_id")) == target_oid) else {}
+        )
+        if prior is None and not remote_row:
+            with contextlib.suppress(Exception):
+                detail_raw = self._feed.get_order_details(
+                    target_oid, symbol=canon_sym
+                ).get_input_data()
+                if not is_upstox_payload_error(detail_raw):
+                    cand_row = extract_upstox_order_row(detail_raw, target_order_id=target_oid)
+                    if _clean_id(cand_row.get("order_id")) in {None, target_oid}:
+                        remote_row = cand_row
+
+        if remote_row:
+            rem_ikey = str(
+                remote_row.get("instrument_key") or remote_row.get("instrument_token") or ""
+            ).strip()
+            if rem_ikey and "|" in rem_ikey:
+                with contextlib.suppress(Exception):
+                    rem_canon = self._codec.to_canonical_symbol(rem_ikey)
+                    if canon_sym and canon_sym != rem_canon:
+                        return self._reject(
+                            grant,
+                            native_id,
+                            "ORDER_SYMBOL_MISMATCH",
+                            f"Cancel symbol {canon_sym!r} != remote order symbol {rem_canon!r}",
+                        )
+                    if not canon_sym:
+                        canon_sym = rem_canon
+            if remote_row.get("status") is not None:
+                rem_filled_check = to_decimal(
+                    remote_row.get("filled_quantity", remote_row.get("traded_quantity", "0")), "0"
+                )
+                rem_orig_check = to_decimal(remote_row.get("quantity"), "0")
+                rem_status = map_upstox_lifecycle_status(
+                    remote_row.get("status"),
+                    filled_qty=rem_filled_check,
+                    orig_qty=rem_orig_check,
+                )
+                if rem_status not in _ACTIVE_STATUSES:
+                    return self._reject(
+                        grant,
+                        native_id,
+                        "UDAPI1250",
+                        f"Order {target_oid} is already in terminal state {rem_status.value}",
+                    )
+
+        sym_fb = prior.symbol if prior is not None else canon_sym
+        if not sym_fb:
             return self._reject(
                 grant,
                 native_id,
-                "ORDER_SYMBOL_MISMATCH",
-                f"Cancel symbol {canon_sym!r} != tracked order symbol {prior.symbol!r}",
+                "UDAPI100038",
+                "CancelOrderRequest requires symbol when order instrument cannot be resolved",
             )
 
         ext = request.venue_extensions
         with self._feed.track_wire_entry() as wire_state:
             try:
                 resp = self._feed.cancel_order(
-                    request.symbol,
+                    sym_fb,
                     target_oid,
                     use_v3=bool(ext.get("use_v3", False)),
                     algo_name=str(ext["algo_name"]) if ext.get("algo_name") else None,
@@ -1276,7 +1451,6 @@ class UpstoxDirectWriteProvider:
             or (prior.strategy_id if prior is not None else None)
             or self.lookup_strategy_id(target_oid)
         )
-        sym_fb = prior.symbol if prior is not None else (canon_sym or "NSE_EQ|INE669E01016")
         snap = project_upstox_order_snapshot(
             payload,
             route=self.route,
@@ -1288,10 +1462,26 @@ class UpstoxDirectWriteProvider:
             strategy_id=strat_out,
             fallback_side=prior.side if prior is not None else OrderSide.BUY,
             fallback_order_type=prior.order_type if prior is not None else OrderType.LIMIT,
-            fallback_qty=prior.quantity if prior is not None else Decimal("0"),
+            fallback_qty=(
+                prior.quantity if prior is not None else to_decimal(remote_row.get("quantity"), "0")
+            ),
             fallback_quantity_unit=prior.quantity_unit if prior is not None else None,
-            fallback_price=prior.price if prior is not None else None,
-            fallback_filled_qty=prior.filled_quantity if prior is not None else Decimal("0"),
+            fallback_price=(
+                prior.price
+                if prior is not None
+                else (
+                    to_decimal(remote_row.get("price"), "0")
+                    if remote_row.get("price") is not None
+                    else None
+                )
+            ),
+            fallback_filled_qty=(
+                prior.filled_quantity
+                if prior is not None
+                else to_decimal(
+                    remote_row.get("filled_quantity", remote_row.get("traded_quantity", "0")), "0"
+                )
+            ),
             fallback_avg_fill_price=prior.avg_fill_price if prior is not None else None,
             position_effect=prior.position_effect if prior is not None else PositionEffect.AUTO,
             force_status=OrderLifecycleStatus.CANCELED,

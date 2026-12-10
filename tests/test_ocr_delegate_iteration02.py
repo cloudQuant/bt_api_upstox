@@ -474,3 +474,226 @@ def test_ocr03_paper_short_margin_double_entry_escrow_duplicate_coid_and_ioc_can
         assert ioc_out.order is not None
         assert ioc_out.order.status == OrderLifecycleStatus.CANCELED
         assert drv.fetch_balances("P_SHORT")[0].locked == Decimal("0")
+
+
+def test_ocr04_direct_writer_dup_coid_terminal_guards_iceberg_and_symbol_resolution() -> None:
+    import json
+    from decimal import Decimal
+    from typing import Any
+
+    import httpx
+    from bt_api_base.contracts.models import (
+        AmendOrderRequest,
+        CancelOrderRequest,
+        OrderRequest,
+        OrderSide,
+        OrderType,
+    )
+    from bt_api_base.contracts.write_safety import (
+        WriteAdmissionGrant,
+        WriteOutcome,
+        WriteStatus,
+    )
+
+    from bt_api_upstox.direct_write_provider import UpstoxDirectWriteProvider
+    from bt_api_upstox.feeds.stock import UpstoxRequestDataStock
+
+    write_paths: list[str] = []
+    modify_bodies: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method in {"POST", "PUT", "DELETE"}:
+            write_paths.append(request.url.path)
+        if request.url.path == "/v2/order/place":
+            return httpx.Response(
+                200, json={"status": "success", "data": {"order_id": "OID-ACTIVE-1"}}
+            )
+        if request.url.path == "/v2/order/details":
+            oid_q = request.url.params.get("order_id")
+            if oid_q == "OID-TERM-1":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "success",
+                        "data": {
+                            "order_id": "OID-TERM-1",
+                            "instrument_token": "NSE_EQ|INE002A01018",
+                            "status": "complete",
+                            "quantity": 50,
+                            "filled_quantity": 50,
+                            "price": 1475.0,
+                            "order_type": "LIMIT",
+                            "transaction_type": "BUY",
+                        },
+                    },
+                )
+            if oid_q == "OID-PARTIAL-ICE":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "success",
+                        "data": {
+                            "order_id": "OID-PARTIAL-ICE",
+                            "instrument_token": "NSE_EQ|INE002A01018",
+                            "status": "open",
+                            "quantity": 100,
+                            "filled_quantity": 40,
+                            "disclosed_quantity": 25,
+                            "price": 1470.0,
+                            "order_type": "LIMIT",
+                            "transaction_type": "BUY",
+                            "validity": "DAY",
+                        },
+                    },
+                )
+            if oid_q == "OID-RELIANCE-OPEN":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "success",
+                        "data": {
+                            "order_id": "OID-RELIANCE-OPEN",
+                            "instrument_token": "NSE_EQ|INE002A01018",
+                            "status": "open",
+                            "quantity": 10,
+                            "filled_quantity": 0,
+                            "price": 1470.0,
+                            "order_type": "LIMIT",
+                            "transaction_type": "BUY",
+                        },
+                    },
+                )
+            return httpx.Response(
+                404,
+                json={"status": "error", "errors": [{"errorCode": "UDAPI100010", "message": "nf"}]},
+            )
+        if request.url.path == "/v2/order/modify":
+            modify_bodies.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(
+                200, json={"status": "success", "data": {"order_id": "OID-PARTIAL-ICE"}}
+            )
+        if request.url.path == "/v2/order/cancel":
+            return httpx.Response(
+                200, json={"status": "success", "data": {"order_id": "OID-RELIANCE-OPEN"}}
+            )
+        raise AssertionError(f"Unexpected path: {request.url}")
+
+    with UpstoxRequestDataStock(
+        environment="live",
+        access_token="eyJ.live.tok",
+        transport=httpx.MockTransport(_handler),
+    ) as feed:
+        writer = UpstoxDirectWriteProvider(feed)
+
+        def _exec(op: str, req: object, coid: str) -> WriteOutcome:
+            nid = writer.reserve_native_identity(account_id="U1", client_order_id=coid)
+            grant = WriteAdmissionGrant(
+                intent_id=f"i-{coid}-{len(write_paths)}",
+                route="UPSTOX___STK",
+                session_generation=writer.current_session_generation(),
+                native_identity=nid,
+            )
+            return writer.send_single_write(grant, op, req)
+
+        # 1. Duplicate active `client_order_id` blocked pre-wire!
+        out1 = _exec(
+            "place_order",
+            OrderRequest(
+                symbol="NSE_EQ|INE002A01018",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("1470.00"),
+                client_order_id="coid-dup-live",
+            ),
+            "coid-dup-live",
+        )
+        assert out1.status == WriteStatus.SENT
+        assert write_paths == ["/v2/order/place"]
+
+        out_dup = _exec(
+            "place_order",
+            OrderRequest(
+                symbol="NSE_EQ|INE002A01018",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("1470.00"),
+                client_order_id="coid-dup-live",
+            ),
+            "coid-dup-live",
+        )
+        assert out_dup.status == WriteStatus.DEFINITE_REJECT
+        assert out_dup.error_code == "DUPLICATE_CLIENT_ORDER_ID"
+        assert write_paths == ["/v2/order/place"]
+
+        # 2. Amend & Cancel on terminal remote order blocked pre-wire (`UDAPI1250`)!
+        term_amend = _exec(
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NSE_EQ|INE002A01018",
+                order_id="OID-TERM-1",
+                new_price=Decimal("1480.00"),
+            ),
+            "am-term",
+        )
+        assert term_amend.status == WriteStatus.DEFINITE_REJECT
+        assert term_amend.error_code == "UDAPI1250"
+
+        term_cancel = _exec(
+            "cancel_order",
+            CancelOrderRequest(symbol="NSE_EQ|INE002A01018", order_id="OID-TERM-1"),
+            "can-term",
+        )
+        assert term_cancel.status == WriteStatus.DEFINITE_REJECT
+        assert term_cancel.error_code == "UDAPI1250"
+        assert write_paths == ["/v2/order/place"]
+
+        # 3. `new_quantity <= filled_quantity` blocked pre-wire; valid amend preserves iceberg qty!
+        bad_qty_amend = _exec(
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NSE_EQ|INE002A01018",
+                order_id="OID-PARTIAL-ICE",
+                new_quantity=Decimal("40"),
+                quantity_unit="shares",
+            ),
+            "am-bad-qty",
+        )
+        assert bad_qty_amend.status == WriteStatus.DEFINITE_REJECT
+        assert bad_qty_amend.error_code == "UDAPI100038"
+
+        ok_ice_amend = _exec(
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NSE_EQ|INE002A01018",
+                order_id="OID-PARTIAL-ICE",
+                new_price=Decimal("1471.00"),
+            ),
+            "am-ice-ok",
+        )
+        assert ok_ice_amend.status == WriteStatus.SENT
+        assert modify_bodies[-1]["disclosed_quantity"] == 25
+
+        # 4. Cold-start cancel with empty symbol resolves real `NSE_EQ|INE002A01018` (never IDEA!)
+        ok_cancel = _exec(
+            "cancel_order",
+            CancelOrderRequest(symbol="", order_id="OID-RELIANCE-OPEN"),
+            "can-rel",
+        )
+        assert ok_cancel.status == WriteStatus.SENT
+        assert ok_cancel.order is not None
+        assert ok_cancel.order.symbol == "NSE_EQ|INE002A01018"
+
+        # Unknown untracked order with empty symbol fails closed (`UDAPI100038`) before wire I/O
+        prev_writes = len(write_paths)
+        unknown_sym_cancel = _exec(
+            "cancel_order",
+            CancelOrderRequest(symbol="", order_id="OID-UNKNOWN-999"),
+            "can-unk",
+        )
+        assert unknown_sym_cancel.status == WriteStatus.DEFINITE_REJECT
+        assert unknown_sym_cancel.error_code == "UDAPI100038"
+        assert len(write_paths) == prev_writes
