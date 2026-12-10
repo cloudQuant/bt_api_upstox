@@ -403,3 +403,108 @@ def test_bhs03_ambiguous_write_classification_prewire_guards_and_tag_lru_evictio
                 strategy_id=None,
             )
         assert len(writer._order_id_by_tag) <= 16
+
+
+def test_bhs04_path_param_encoding_strict_order_params_date_windows_and_async_parity() -> None:
+    import asyncio
+    from decimal import Decimal
+
+    from bt_api_upstox.exchange_data import UpstoxExchangeDataStock
+    from tests.conftest import load_golden
+
+    # 1. All path parameters URL-encoded against path traversal / query injection
+    ex_data = UpstoxExchangeDataStock(environment="live")
+    encoded_path = ex_data.get_rest_path(
+        "request_access_token_v3",
+        client_id="cid/segment?inject=1",
+    )
+    assert "?" not in encoded_path
+    assert "cid%2Fsegment%3Finject%3D1" in encoded_path
+    with pytest.raises(ValueError, match="Invalid path parameter"):
+        ex_data.get_rest_path("get_market_status", exchange="")
+
+    # 2. Strict `make_order` / `place_order` / `get_kline` / `get_historical_trades` guards
+    wire_count = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal wire_count
+        wire_count += 1
+        return httpx.Response(200, json=load_golden("profile.json"))
+
+    with UpstoxRequestDataStock(
+        environment="live",
+        access_token="eyJ.live.tok",
+        transport=httpx.MockTransport(_handler),
+    ) as feed:
+        # Unknown side in `make_order` MUST NOT silently turn into a live BUY!
+        with pytest.raises(ContractError, match="Invalid order side"):
+            feed.make_order("NSE_EQ|INE669E01016", 10, "12.90", order_type="typo-limit")
+        with pytest.raises(ContractError, match="Explicit side"):
+            feed.make_order("NSE_EQ|INE669E01016", 10, "12.90", order_type="limit")
+
+        # Fractional or boolean quantities MUST NOT truncate or coerce to 1!
+        with pytest.raises(ContractError, match="positive integer"):
+            feed.make_order("NSE_EQ|INE669E01016", Decimal("10.5"), "12.90", "buy-limit")
+        with pytest.raises(ContractError, match="positive integer"):
+            feed.place_order(
+                symbol="NSE_EQ|INE669E01016",
+                transaction_type="BUY",
+                quantity=True,
+                order_type="LIMIT",
+                price="12.90",
+            )
+        with pytest.raises(ContractError, match="price > 0"):
+            feed.place_order(
+                symbol="NSE_EQ|INE669E01016",
+                transaction_type="BUY",
+                quantity=10,
+                order_type="LIMIT",
+                price="0",
+            )
+
+        # Inverted / malformed ISO date ranges rejected before wire I/O
+        with pytest.raises(ContractError, match="Inverted date range"):
+            feed.get_kline(
+                "NSE_EQ|INE669E01016",
+                "1d",
+                from_date="2026-11-20",
+                to_date="2026-11-10",
+            )
+        with pytest.raises(ContractError, match="YYYY-MM-DD"):
+            feed.get_historical_trades(start_date="2026/11/01", end_date="2026-11-10")
+        with pytest.raises(ContractError, match="positive integer"):
+            feed.get_kline("NSE_EQ|INE669E01016", "1d", count=True)
+        assert wire_count == 0
+
+    # 3. Async parity methods
+    async def _run_async_parity() -> None:
+        def _async_mock(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v2/user/profile":
+                return httpx.Response(200, json=load_golden("profile.json"))
+            if request.url.path == "/v2/user/get-funds-and-margin":
+                return httpx.Response(200, json=load_golden("funds_and_margin.json"))
+            if request.url.path == "/v2/market-quote/quotes":
+                return httpx.Response(200, json=load_golden("full_market_quote.json"))
+            if request.url.path == "/v2/order/retrieve-all":
+                return httpx.Response(200, json=load_golden("order_book.json"))
+            if request.url.path == "/v2/portfolio/short-term-positions":
+                return httpx.Response(200, json=load_golden("positions.json"))
+            raise AssertionError(f"Unexpected path: {request.url.path}")
+
+        async with UpstoxRequestDataStock(
+            environment="live",
+            access_token="eyJ.live.tok",
+            async_transport=httpx.MockTransport(_async_mock),
+        ) as afeed:
+            prof = (await afeed.async_get_profile()).get_data()
+            assert prof[0].get_account_id() == "UPX881920"
+            funds = (await afeed.async_get_funds_and_margin(segment="SEC")).get_data()
+            assert funds[0].available_margin == pytest.approx(334999.50)
+            quote = (await afeed.async_get_full_market_quote("NSE_EQ|INE669E01016")).get_data()
+            assert quote[0].get_last_price() == pytest.approx(12.97)
+            orders = (await afeed.async_get_order_book()).get_data()
+            assert len(orders) == 3
+            positions = (await afeed.async_get_positions()).get_data()
+            assert len(positions) == 2
+
+    asyncio.run(_run_async_parity())

@@ -207,10 +207,12 @@ class UpstoxExchangeData(ExchangeData):
         template = self.rest_paths.get(key)
         if not template:
             self.raise_path_error(self.exchange_name, key)
-        encoded_params = {
-            k: quote(str(v), safe="") if k == "instrument_key" else str(v)
-            for k, v in params.items()
-        }
+        encoded_params: dict[str, str] = {}
+        for k, v in params.items():
+            text = str(v).strip()
+            if not text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+                raise ValueError(f"[UPSTOX] Invalid path parameter {k}={v!r}")
+            encoded_params[k] = quote(text, safe="")
         return str(template).format(**encoded_params)
 
     def get_base_url_for_key(self, key: str) -> str:

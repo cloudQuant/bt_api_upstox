@@ -43,6 +43,54 @@ UPSTOX_MAX_MULTI_CANCEL_ORDERS = 10
 UPSTOX_MAX_MULTI_PLACE_ORDERS = 25
 
 
+def _require_positive_int(raw: Any, *, field_name: str) -> int:
+    if isinstance(raw, bool) or raw is None:
+        raise ContractError(f"[UPSTOX] {field_name} must be a positive integer, got {raw!r}")
+    dec = to_decimal(raw, default=None)
+    if dec <= Decimal("0") or dec != dec.to_integral_value():
+        raise ContractError(f"[UPSTOX] {field_name} must be a positive integer, got {raw!r}")
+    return int(dec)
+
+
+def _require_non_negative_int(raw: Any, *, field_name: str, max_value: int | None = None) -> int:
+    if isinstance(raw, bool) or raw is None:
+        raise ContractError(f"[UPSTOX] {field_name} must be a non-negative integer, got {raw!r}")
+    dec = to_decimal(raw, default=None)
+    if dec < Decimal("0") or dec != dec.to_integral_value():
+        raise ContractError(f"[UPSTOX] {field_name} must be a non-negative integer, got {raw!r}")
+    val = int(dec)
+    if max_value is not None and val > max_value:
+        raise ContractError(f"[UPSTOX] {field_name} ({val}) cannot exceed {max_value}")
+    return val
+
+
+def _validate_iso_date(raw_date: str, *, field_name: str) -> str:
+    cleaned = validate_no_control_chars(str(raw_date or "").strip(), field_name=field_name)
+    try:
+        dt = datetime.strptime(cleaned, "%Y-%m-%d")
+    except ValueError as exc:
+        raise ContractError(
+            f"[UPSTOX] {field_name} must be YYYY-MM-DD calendar date, got {raw_date!r}"
+        ) from exc
+    return dt.strftime("%Y-%m-%d")
+
+
+def _validate_iso_date_window(
+    from_date: str,
+    to_date: str,
+    *,
+    from_field: str = "from_date",
+    to_field: str = "to_date",
+) -> tuple[str, str]:
+    clean_from = _validate_iso_date(from_date, field_name=from_field)
+    clean_to = _validate_iso_date(to_date, field_name=to_field)
+    if clean_from > clean_to:
+        raise ContractError(
+            f"[UPSTOX] Inverted date range: {from_field} ({clean_from}) > {to_field} ({clean_to})"
+        )
+    return clean_from, clean_to
+
+
 def _extract_rows_list(raw: Any) -> list[Mapping[str, Any]]:
     if isinstance(raw, list):
         return [r for r in raw if isinstance(r, Mapping)]
@@ -190,14 +238,18 @@ class UpstoxRequestDataStock(UpstoxRequestData):
         txn = str(transaction_type).strip().upper()
         if txn not in {"BUY", "SELL"}:
             raise ContractError(f"[UPSTOX] transaction_type must be BUY or SELL, got {txn!r}")
+        qty_int = _require_positive_int(quantity, field_name="quantity")
+        px_dec = to_decimal(price, default=None)
+        if px_dec < Decimal("0"):
+            raise ContractError(f"[UPSTOX] price must be >= 0, got {price!r}")
         return self.request(
             "get_brokerage",
             params={
                 "instrument_token": canon,
-                "quantity": int(quantity),
+                "quantity": qty_int,
                 "product": prod,
                 "transaction_type": txn,
-                "price": float(to_decimal(price, "0")),
+                "price": float(px_dec),
             },
             operation_kind="read",
         )
@@ -398,13 +450,17 @@ class UpstoxRequestDataStock(UpstoxRequestData):
     ) -> RequestData:
         """`GET /v2/historical-candle/{instrument_key}/{interval}/{to_date}/{from_date}`."""
         canon = self._codec.to_canonical_symbol(symbol)
+        clean_iv = validate_no_control_chars(str(interval or "").strip(), field_name="interval")
+        if not clean_iv:
+            raise ContractError("[UPSTOX] interval must be non-empty")
+        clean_from, clean_to = _validate_iso_date_window(from_date, to_date)
         return self.request(
             "get_historical_candle",
             path_params={
                 "instrument_key": canon,
-                "interval": interval,
-                "to_date": to_date,
-                "from_date": from_date,
+                "interval": clean_iv,
+                "to_date": clean_to,
+                "from_date": clean_from,
             },
             extra_data={"symbol_name": canon, **(dict(extra_data) if extra_data else {})},
             operation_kind="read",
@@ -413,7 +469,7 @@ class UpstoxRequestDataStock(UpstoxRequestData):
                     expand_upstox_historical_bars(
                         raw,
                         symbol_name=ed.get("symbol_name", canon),
-                        timeframe=interval,
+                        timeframe=clean_iv,
                         asset_type=ed.get("asset_type", "STK"),
                     ),
                     True,
@@ -432,9 +488,12 @@ class UpstoxRequestDataStock(UpstoxRequestData):
     ) -> RequestData:
         """`GET /v2/historical-candle/intraday/{instrument_key}/{interval}` (`1m` | `30m`)."""
         canon = self._codec.to_canonical_symbol(symbol)
+        clean_iv = validate_no_control_chars(str(interval or "").strip(), field_name="interval")
+        if not clean_iv:
+            raise ContractError("[UPSTOX] interval must be non-empty")
         return self.request(
             "get_intraday_candle",
-            path_params={"instrument_key": canon, "interval": interval},
+            path_params={"instrument_key": canon, "interval": clean_iv},
             extra_data={"symbol_name": canon, **(dict(extra_data) if extra_data else {})},
             operation_kind="read",
             normalize_func=lambda raw, ed: (
@@ -442,7 +501,7 @@ class UpstoxRequestDataStock(UpstoxRequestData):
                     expand_upstox_historical_bars(
                         raw,
                         symbol_name=ed.get("symbol_name", canon),
-                        timeframe=interval,
+                        timeframe=clean_iv,
                         asset_type=ed.get("asset_type", "STK"),
                     ),
                     True,
@@ -464,14 +523,19 @@ class UpstoxRequestDataStock(UpstoxRequestData):
     ) -> RequestData:
         """`GET /v3/historical-candle/{instrument_key}/{unit}/{interval}/{to_date}/{from_date}`."""
         canon = self._codec.to_canonical_symbol(symbol)
+        clean_unit = validate_no_control_chars(str(unit or "").strip(), field_name="unit")
+        clean_iv = validate_no_control_chars(str(interval or "").strip(), field_name="interval")
+        if not clean_unit or not clean_iv:
+            raise ContractError("[UPSTOX] v3 candle unit and interval must be non-empty")
+        clean_from, clean_to = _validate_iso_date_window(from_date, to_date)
         return self.request(
             "get_historical_candle_v3",
             path_params={
                 "instrument_key": canon,
-                "unit": unit,
-                "interval": interval,
-                "to_date": to_date,
-                "from_date": from_date,
+                "unit": clean_unit,
+                "interval": clean_iv,
+                "to_date": clean_to,
+                "from_date": clean_from,
             },
             extra_data={"symbol_name": canon, **(dict(extra_data) if extra_data else {})},
             operation_kind="read",
@@ -480,7 +544,7 @@ class UpstoxRequestDataStock(UpstoxRequestData):
                     expand_upstox_historical_bars(
                         raw,
                         symbol_name=ed.get("symbol_name", canon),
-                        timeframe=f"{unit}/{interval}",
+                        timeframe=f"{clean_unit}/{clean_iv}",
                         asset_type=ed.get("asset_type", "STK"),
                     ),
                     True,
@@ -500,9 +564,13 @@ class UpstoxRequestDataStock(UpstoxRequestData):
     ) -> RequestData:
         """`GET /v3/historical-candle/intraday/{instrument_key}/{unit}/{interval}`."""
         canon = self._codec.to_canonical_symbol(symbol)
+        clean_unit = validate_no_control_chars(str(unit or "").strip(), field_name="unit")
+        clean_iv = validate_no_control_chars(str(interval or "").strip(), field_name="interval")
+        if not clean_unit or not clean_iv:
+            raise ContractError("[UPSTOX] v3 candle unit and interval must be non-empty")
         return self.request(
             "get_intraday_candle_v3",
-            path_params={"instrument_key": canon, "unit": unit, "interval": interval},
+            path_params={"instrument_key": canon, "unit": clean_unit, "interval": clean_iv},
             extra_data={"symbol_name": canon, **(dict(extra_data) if extra_data else {})},
             operation_kind="read",
             normalize_func=lambda raw, ed: (
@@ -510,7 +578,7 @@ class UpstoxRequestDataStock(UpstoxRequestData):
                     expand_upstox_historical_bars(
                         raw,
                         symbol_name=ed.get("symbol_name", canon),
-                        timeframe=f"{unit}/{interval}",
+                        timeframe=f"{clean_unit}/{clean_iv}",
                         asset_type=ed.get("asset_type", "STK"),
                     ),
                     True,
@@ -531,6 +599,7 @@ class UpstoxRequestDataStock(UpstoxRequestData):
         """Standard `Feed.get_kline` routing v2 native intervals & v3 granular intervals."""
         canon = self._codec.to_canonical_symbol(str(symbol))
         tf = normalize_upstox_timeframe(period)
+        cnt_int = _require_positive_int(count, field_name="count")
         ed = dict(extra_data) if isinstance(extra_data, Mapping) else {}
         if kwargs.get("intraday_only"):
             if tf.v2_interval is not None and tf.is_intraday_capable and not kwargs.get("use_v3"):
@@ -539,9 +608,10 @@ class UpstoxRequestDataStock(UpstoxRequestData):
                 canon, unit=tf.v3_unit, interval=tf.v3_interval, extra_data=ed
             )
 
-        def_from, def_to = default_upstox_date_window(tf, limit=max(1, int(count)))
-        from_date = str(kwargs.get("from_date") or def_from).strip()
-        to_date = str(kwargs.get("to_date") or def_to).strip()
+        def_from, def_to = default_upstox_date_window(tf, limit=cnt_int)
+        raw_from = str(kwargs.get("from_date") or def_from).strip()
+        raw_to = str(kwargs.get("to_date") or def_to).strip()
+        from_date, to_date = _validate_iso_date_window(raw_from, raw_to)
 
         if tf.v2_interval is not None and not kwargs.get("use_v3"):
             return self.get_historical_candle(
@@ -590,27 +660,44 @@ class UpstoxRequestDataStock(UpstoxRequestData):
         otype = normalize_upstox_order_type(order_type)
         prod = normalize_upstox_product_code(product)
         val = normalize_upstox_validity(validity)
-        if int(quantity) <= 0:
-            raise ContractError(f"[UPSTOX] Order quantity must be > 0, got {quantity}")
+        qty_int = _require_positive_int(quantity, field_name="quantity")
+        disc_int = _require_non_negative_int(
+            disclosed_quantity, field_name="disclosed_quantity", max_value=qty_int
+        )
 
-        px_dec = to_decimal(price, "0") if otype in {"LIMIT", "SL"} else Decimal("0")
-        trig_dec = to_decimal(trigger_price, "0") if otype in {"SL", "SL-M"} else Decimal("0")
+        if otype in {"LIMIT", "SL"}:
+            px_dec = to_decimal(price, default=None)
+            if px_dec <= Decimal("0"):
+                raise ContractError(f"[UPSTOX] {otype} order requires price > 0, got {price!r}")
+        else:
+            px_dec = Decimal("0")
+
+        if otype in {"SL", "SL-M"}:
+            trig_dec = to_decimal(trigger_price, default=None)
+            if trig_dec <= Decimal("0"):
+                raise ContractError(
+                    f"[UPSTOX] {otype} order requires trigger_price > 0, got {trigger_price!r}"
+                )
+        else:
+            trig_dec = Decimal("0")
         clean_tag = derive_upstox_order_tag(tag) if tag else ""
 
         body: dict[str, Any] = {
-            "quantity": int(quantity),
+            "quantity": qty_int,
             "product": prod,
             "validity": val,
             "price": float(px_dec),
             "instrument_token": canon,
             "order_type": otype,
             "transaction_type": txn,
-            "disclosed_quantity": int(disclosed_quantity),
+            "disclosed_quantity": disc_int,
             "trigger_price": float(trig_dec),
             "is_amo": bool(is_amo),
         }
         if clean_tag:
             body["tag"] = clean_tag
+        if isinstance(market_protection, bool):
+            raise ContractError("[UPSTOX] market_protection must not be a boolean")
         if otype in {"MARKET", "SL-M"}:
             mp = -1 if market_protection is None else int(market_protection)
             body["market_protection"] = mp
@@ -650,13 +737,30 @@ class UpstoxRequestDataStock(UpstoxRequestData):
         del offset
         if post_only:
             raise ContractError("[UPSTOX] Upstox API v2 does not support post_only orders")
-        ot_norm = str(order_type or "buy-limit").strip().lower()
+        if order_type is None or not str(order_type).strip():
+            raise ContractError("[UPSTOX] order_type must be non-empty")
+        ot_norm = str(order_type).strip().lower()
         if "-" in ot_norm:
             side_part, type_part = ot_norm.split("-", 1)
         else:
-            side_part = str(kwargs.get("side") or "buy").strip().lower()
+            raw_side = kwargs.get("side")
+            if raw_side is None or not str(raw_side).strip():
+                raise ContractError(
+                    "[UPSTOX] Explicit side ('BUY'/'SELL') is required "
+                    f"for order_type={order_type!r}"
+                )
+            side_part = str(raw_side).strip().lower()
             type_part = ot_norm
-        txn = "SELL" if side_part.startswith("s") else "BUY"
+        if side_part in {"buy", "b"}:
+            txn = "BUY"
+        elif side_part in {"sell", "s"}:
+            txn = "SELL"
+        else:
+            raise ContractError(
+                f"[UPSTOX] Invalid order side {side_part!r} in order_type={order_type!r}; "
+                "expected 'buy' or 'sell'"
+            )
+        qty_int = _require_positive_int(volume, field_name="volume")
         ed = extra_data if isinstance(extra_data, Mapping) else {}
         prod = str(kwargs.get("product") or ed.get("product") or "D")
         val = str(kwargs.get("validity") or ed.get("validity") or "DAY")
@@ -667,11 +771,11 @@ class UpstoxRequestDataStock(UpstoxRequestData):
         return self.place_order(
             symbol=str(symbol),
             transaction_type=txn,
-            quantity=int(to_decimal(volume, "0")),
+            quantity=qty_int,
             order_type=type_part,
             product=prod,
             validity=val,
-            price=to_decimal(price, "0") if price is not None else Decimal("0"),
+            price=to_decimal(price, default=None) if price is not None else Decimal("0"),
             trigger_price=trig_dec,
             tag=client_order_id,
             use_v3=bool(kwargs.get("use_v3", False)),
@@ -698,18 +802,32 @@ class UpstoxRequestDataStock(UpstoxRequestData):
             raise ContractError("[UPSTOX] modify_order requires non-empty order_id")
         otype = normalize_upstox_order_type(order_type)
         val = normalize_upstox_validity(validity)
-        if int(quantity) <= 0:
-            raise ContractError(f"[UPSTOX] modify_order quantity must be > 0, got {quantity}")
-        px_dec = to_decimal(price, "0") if otype in {"LIMIT", "SL"} else Decimal("0")
-        trig_dec = to_decimal(trigger_price, "0") if otype in {"SL", "SL-M"} else Decimal("0")
+        qty_int = _require_positive_int(quantity, field_name="quantity")
+        disc_int = _require_non_negative_int(
+            disclosed_quantity, field_name="disclosed_quantity", max_value=qty_int
+        )
+        if otype in {"LIMIT", "SL"}:
+            px_dec = to_decimal(price, default=None)
+            if px_dec <= Decimal("0"):
+                raise ContractError(f"[UPSTOX] {otype} modify_order requires price > 0")
+        else:
+            px_dec = Decimal("0")
+        if otype in {"SL", "SL-M"}:
+            trig_dec = to_decimal(trigger_price, default=None)
+            if trig_dec <= Decimal("0"):
+                raise ContractError(f"[UPSTOX] {otype} modify_order requires trigger_price > 0")
+        else:
+            trig_dec = Decimal("0")
+        if isinstance(market_protection, bool):
+            raise ContractError("[UPSTOX] market_protection must not be a boolean")
 
         body: dict[str, Any] = {
-            "quantity": int(quantity),
+            "quantity": qty_int,
             "validity": val,
             "price": float(px_dec),
             "order_id": oid,
             "order_type": otype,
-            "disclosed_quantity": int(disclosed_quantity),
+            "disclosed_quantity": disc_int,
             "trigger_price": float(trig_dec),
         }
         if otype in {"MARKET", "SL-M"}:
@@ -935,11 +1053,16 @@ class UpstoxRequestDataStock(UpstoxRequestData):
         segment: str | None = None,
     ) -> RequestData:
         """`GET /v2/charges/historical-trades`."""
+        clean_start, clean_end = _validate_iso_date_window(
+            start_date, end_date, from_field="start_date", to_field="end_date"
+        )
+        p_num = _require_positive_int(page_number, field_name="page_number")
+        p_size = _require_positive_int(page_size, field_name="page_size")
         params: dict[str, Any] = {
-            "start_date": validate_no_control_chars(start_date.strip(), field_name="start_date"),
-            "end_date": validate_no_control_chars(end_date.strip(), field_name="end_date"),
-            "page_number": max(1, int(page_number)),
-            "page_size": max(1, int(page_size)),
+            "start_date": clean_start,
+            "end_date": clean_end,
+            "page_number": p_num,
+            "page_size": p_size,
         }
         if segment:
             params["segment"] = validate_no_control_chars(
@@ -1054,6 +1177,7 @@ class UpstoxRequestDataStock(UpstoxRequestData):
         txn = str(transaction_type).strip().upper()
         if txn not in {"BUY", "SELL"}:
             raise ContractError(f"[UPSTOX] transaction_type must be BUY or SELL, got {txn!r}")
+        qty_int = _require_positive_int(quantity, field_name="quantity")
         return self.request(
             "convert_position",
             body={
@@ -1061,7 +1185,7 @@ class UpstoxRequestDataStock(UpstoxRequestData):
                 "new_product": new_p,
                 "old_product": old_p,
                 "transaction_type": txn,
-                "quantity": int(quantity),
+                "quantity": qty_int,
             },
             operation_kind="write",
         )
@@ -1163,3 +1287,170 @@ class UpstoxRequestDataStock(UpstoxRequestData):
                 cleaned.append(norm)
         params = {"update_types": ",".join(cleaned)} if cleaned else None
         return self.request("authorize_portfolio_stream_feed", params=params, operation_kind="read")
+
+    # ------------------------------------------------------------------
+    # 7. Async REST Parity Methods (`async_*`)
+    # ------------------------------------------------------------------
+    async def async_get_profile(
+        self, *, extra_data: Mapping[str, Any] | None = None
+    ) -> RequestData:
+        """Async `GET /v2/user/profile`."""
+        return await self.async_request(
+            "get_profile",
+            extra_data=extra_data,
+            operation_kind="read",
+            normalize_func=lambda raw, ed: _norm_result(
+                [UpstoxAccountData(raw, "INR", ed.get("asset_type", "STK"), True).init_data()],
+                raw,
+            ),
+        )
+
+    async def async_get_funds_and_margin(
+        self,
+        *,
+        segment: str | None = None,
+        use_v3: bool = False,
+        extra_data: Mapping[str, Any] | None = None,
+    ) -> RequestData:
+        """Async `GET /v2/user/get-funds-and-margin`."""
+        params: dict[str, Any] = {}
+        if segment and str(segment).strip():
+            seg = validate_no_control_chars(str(segment).strip().upper(), field_name="segment")
+            if seg not in {"SEC", "COM"}:
+                raise ContractError(f"[UPSTOX] segment must be 'SEC' or 'COM', got {segment!r}")
+            params["segment"] = seg
+        key = "get_funds_and_margin_v3" if use_v3 else "get_funds_and_margin"
+        return await self.async_request(
+            key,
+            params=params or None,
+            extra_data=extra_data,
+            operation_kind="read",
+            normalize_func=lambda raw, ed: _norm_result(
+                [
+                    UpstoxBalanceData(
+                        raw,
+                        "INR",
+                        ed.get("asset_type", "STK"),
+                        True,
+                        account_id=self.user_id or None,
+                    ).init_data()
+                ],
+                raw,
+            ),
+        )
+
+    async def async_get_full_market_quote(
+        self,
+        symbols: str | Sequence[str],
+        *,
+        extra_data: Mapping[str, Any] | None = None,
+    ) -> RequestData:
+        """Async `GET /v2/market-quote/quotes`."""
+        primary, joined = self._join_instrument_keys(symbols)
+        return await self.async_request(
+            "get_full_market_quote",
+            params={"instrument_key": joined},
+            extra_data={"symbol_name": primary, **(dict(extra_data) if extra_data else {})},
+            operation_kind="read",
+            normalize_func=lambda raw, ed: _norm_result(
+                [
+                    UpstoxTickerData(
+                        raw, ed.get("symbol_name", primary), ed.get("asset_type", "STK"), True
+                    ).init_data()
+                ],
+                raw,
+            ),
+        )
+
+    async def async_get_ltp(
+        self,
+        symbols: str | Sequence[str],
+        *,
+        use_v3: bool = False,
+        extra_data: Mapping[str, Any] | None = None,
+    ) -> RequestData:
+        """Async `GET /v2/market-quote/ltp` (or `/v3/market-quote/ltp`)."""
+        primary, joined = self._join_instrument_keys(symbols)
+        key = "get_market_quote_ltp_v3" if use_v3 else "get_market_quote_ltp"
+        return await self.async_request(
+            key,
+            params={"instrument_key": joined},
+            extra_data={"symbol_name": primary, **(dict(extra_data) if extra_data else {})},
+            operation_kind="read",
+            normalize_func=lambda raw, ed: _norm_result(
+                [
+                    UpstoxTickerData(
+                        raw, ed.get("symbol_name", primary), ed.get("asset_type", "STK"), True
+                    ).init_data()
+                ],
+                raw,
+            ),
+        )
+
+    async def async_get_order_book(
+        self, *, extra_data: Mapping[str, Any] | None = None
+    ) -> RequestData:
+        """Async `GET /v2/order/retrieve-all`."""
+        return await self.async_request(
+            "get_order_book",
+            extra_data=extra_data,
+            operation_kind="read",
+            normalize_func=lambda raw, ed: _norm_result(
+                [
+                    UpstoxOrderData(row, "", ed.get("asset_type", "STK"), True).init_data()
+                    for row in _extract_rows_list(raw)
+                ],
+                raw,
+            ),
+        )
+
+    async def async_get_positions(
+        self, *, extra_data: Mapping[str, Any] | None = None
+    ) -> RequestData:
+        """Async `GET /v2/portfolio/short-term-positions`."""
+        return await self.async_request(
+            "get_positions",
+            extra_data=extra_data,
+            operation_kind="read",
+            normalize_func=lambda raw, ed: _norm_result(
+                [
+                    UpstoxPositionData(row, "", ed.get("asset_type", "STK"), True).init_data()
+                    for row in _extract_rows_list(raw)
+                ],
+                raw,
+            ),
+        )
+
+    async def async_get_holdings(
+        self, *, extra_data: Mapping[str, Any] | None = None
+    ) -> RequestData:
+        """Async `GET /v2/portfolio/long-term-holdings`."""
+        return await self.async_request(
+            "get_holdings",
+            extra_data=extra_data,
+            operation_kind="read",
+            normalize_func=lambda raw, ed: _norm_result(
+                [
+                    UpstoxPositionData(row, "", ed.get("asset_type", "STK"), True).init_data()
+                    for row in _extract_rows_list(raw)
+                ],
+                raw,
+            ),
+        )
+
+    async def async_get_trades_for_day(
+        self, *, extra_data: Mapping[str, Any] | None = None
+    ) -> RequestData:
+        """Async `GET /v2/order/trades/get-trades-for-day`."""
+        return await self.async_request(
+            "get_trades_for_day",
+            extra_data=extra_data,
+            operation_kind="read",
+            normalize_func=lambda raw, ed: _norm_result(
+                [
+                    UpstoxTradeData(row, "", ed.get("asset_type", "STK"), True).init_data()
+                    for row in _extract_rows_list(raw)
+                ],
+                raw,
+            ),
+        )
