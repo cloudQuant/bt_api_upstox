@@ -602,3 +602,85 @@ def test_bhs05_container_cross_symbol_isolation_partial_status_positions_and_bar
             symbol="NSE_EQ|INE669E01016",
             timeframe="1d",
         )
+
+
+def test_bhs06_ws_frame_dos_cap_fullfeed_with_ltpc_fx_precision_reconcile_and_dedup() -> None:
+    from decimal import Decimal
+
+    from bt_api_base.contracts.errors import MalformedPayloadError
+    from bt_api_base.contracts.models import OrderBookSnapshot, TickerSnapshot
+
+    from bt_api_upstox.typed_ports import (
+        UPSTOX_MAX_WS_FRAME_BYTES,
+        create_upstox_stream_port,
+        decode_upstox_protobuf_feed_response,
+        encode_upstox_protobuf_feed_response,
+    )
+
+    stream = create_upstox_stream_port(account_id="UPX881920")
+    stream.start()
+
+    # 1. Oversized (>4 MiB) or truncated Proto3 / malformed JSON frames raise MalformedPayloadError
+    with pytest.raises(MalformedPayloadError, match="exceeds"):
+        decode_upstox_protobuf_feed_response(b"\x08" * (UPSTOX_MAX_WS_FRAME_BYTES + 1))
+    with pytest.raises(MalformedPayloadError, match="Malformed"):
+        stream.ingest_market_feed_protobuf(b"\x80\x80\x80")
+    with pytest.raises(MalformedPayloadError, match="exceeds"):
+        stream.ingest_portfolio_stream_json("{" + (" " * (UPSTOX_MAX_WS_FRAME_BYTES + 2)) + "}")
+    with pytest.raises(MalformedPayloadError, match="Malformed"):
+        stream.ingest_portfolio_stream_json("{not-valid-json")
+
+    # 2. Frame carrying BOTH top-level `ltpc` and `fullFeed` preserves depth + 4-decimal FX tick!
+    pkt1 = encode_upstox_protobuf_feed_response(
+        {
+            "NCD_FO|99112": {
+                "ltpc": {"ltp": 84.1225, "ltt": 1763027100000, "ltq": 10, "cp": 84.05},
+                "fullFeed": {
+                    "marketFF": {
+                        "ltpc": {"ltp": 84.1225, "ltt": 1763027100000, "ltq": 10, "cp": 84.05},
+                        "marketLevel": {
+                            "bidAskQuote": [
+                                {"bidQ": 10, "bidP": 84.1200, "askQ": 15, "askP": 84.1250},
+                                {"bidQ": 5, "bidP": 84.1200, "askQ": 20, "askP": 84.1275},
+                            ]
+                        },
+                    }
+                },
+            }
+        },
+        current_ts=1763027100100,
+    )
+    envs1 = stream.ingest_market_feed_protobuf(pkt1)
+    assert len(envs1) == 2
+    assert isinstance(envs1[0].payload, TickerSnapshot)
+    assert envs1[0].payload.last_price == Decimal("84.1225")
+    assert isinstance(envs1[1].payload, OrderBookSnapshot)
+    assert envs1[1].payload.bids[0] == (Decimal("84.12"), Decimal("15"))
+
+    # 3. Consecutive depth update with identical `ltt` must have distinct dedup_key!
+    pkt2 = encode_upstox_protobuf_feed_response(
+        {
+            "NCD_FO|99112": {
+                "fullFeed": {
+                    "marketFF": {
+                        "ltpc": {"ltp": 84.1225, "ltt": 1763027100000, "ltq": 10, "cp": 84.05},
+                        "marketLevel": {
+                            "bidAskQuote": [
+                                {"bidQ": 30, "bidP": 84.1225, "askQ": 15, "askP": 84.1250},
+                            ]
+                        },
+                    }
+                }
+            }
+        },
+        current_ts=1763027100100,
+    )
+    envs2 = stream.ingest_market_feed_protobuf(pkt2)
+    assert envs1[1].dedup_key != envs2[1].dedup_key
+
+    # 4. `mark_disconnected()` -> unhealthy -> `mark_reconciled()` -> healthy
+    stream.mark_disconnected()
+    assert stream.is_healthy is False
+    stream.mark_reconciled()
+    assert stream.is_healthy is True
+    stream.stop()

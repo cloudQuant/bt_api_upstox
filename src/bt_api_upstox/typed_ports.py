@@ -24,17 +24,22 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import struct
 import threading
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
 from bt_api_base.contracts.envelopes import EventPage, StreamEventEnvelope
-from bt_api_base.contracts.errors import CapabilityNotSupportedError, ContractError
+from bt_api_base.contracts.errors import (
+    CapabilityNotSupportedError,
+    ContractError,
+    MalformedPayloadError,
+)
 from bt_api_base.contracts.models import (
     FillSnapshot,
     OrderBookSnapshot,
@@ -58,6 +63,7 @@ from bt_api_upstox.normalization import parse_upstox_timestamp_utc, to_decimal
 from bt_api_upstox.symbol_codec import UpstoxSymbolCodec
 
 __all__ = [
+    "UPSTOX_MAX_WS_FRAME_BYTES",
     "UpstoxAccountSessionAdapter",
     "UpstoxExecutionIdentityAssuranceAdapter",
     "UpstoxMarketSessionAdapter",
@@ -75,6 +81,8 @@ __all__ = [
     "encode_upstox_protobuf_feed_response",
 ]
 
+UPSTOX_MAX_WS_FRAME_BYTES = 4 * 1024 * 1024
+_MAX_TRACKED_WS_ORDERS = 10_000
 _WS_MODES: frozenset[str] = frozenset({"ltpc", "full", "option_greeks", "full_d30"})
 _WS_METHODS: frozenset[str] = frozenset({"sub", "change_mode", "unsub"})
 _FEED_RESPONSE_TYPES: dict[int, str] = {
@@ -242,24 +250,33 @@ def _decode_feed_proto(chunk: bytes) -> dict[str, Any]:
 
 def decode_upstox_protobuf_feed_response(packet: bytes) -> dict[str, Any]:
     """Decode an official Upstox Proto3 `FeedResponse` binary WebSocket frame into a Python dict."""
+    if len(packet) > UPSTOX_MAX_WS_FRAME_BYTES:
+        raise MalformedPayloadError(
+            f"[UPSTOX] Market Data Feed Proto3 packet exceeds {UPSTOX_MAX_WS_FRAME_BYTES} bytes"
+        )
     resp_type = "live_feed"
     current_ts = 0
     feeds: dict[str, dict[str, Any]] = {}
-    for fnum, wtype, val in _iter_proto_fields(packet):
-        if fnum == 1 and wtype == 0:
-            resp_type = _FEED_RESPONSE_TYPES.get(int(val), "live_feed")
-        elif fnum == 2 and wtype == 2:
-            entry_key = ""
-            entry_feed: dict[str, Any] = {}
-            for ef_num, ef_wtype, ef_val in _iter_proto_fields(val):
-                if ef_num == 1 and ef_wtype == 2:
-                    entry_key = ef_val.decode("utf-8", errors="replace")
-                elif ef_num == 2 and ef_wtype == 2:
-                    entry_feed = _decode_feed_proto(ef_val)
-            if entry_key:
-                feeds[entry_key] = entry_feed
-        elif fnum == 3 and wtype == 0:
-            current_ts = int(val)
+    try:
+        for fnum, wtype, val in _iter_proto_fields(packet):
+            if fnum == 1 and wtype == 0:
+                resp_type = _FEED_RESPONSE_TYPES.get(int(val), "live_feed")
+            elif fnum == 2 and wtype == 2:
+                entry_key = ""
+                entry_feed: dict[str, Any] = {}
+                for ef_num, ef_wtype, ef_val in _iter_proto_fields(val):
+                    if ef_num == 1 and ef_wtype == 2:
+                        entry_key = ef_val.decode("utf-8", errors="replace")
+                    elif ef_num == 2 and ef_wtype == 2:
+                        entry_feed = _decode_feed_proto(ef_val)
+                if entry_key:
+                    feeds[entry_key] = entry_feed
+            elif fnum == 3 and wtype == 0:
+                current_ts = int(val)
+    except (ValueError, struct.error) as exc:
+        raise MalformedPayloadError(
+            f"[UPSTOX] Malformed Market Data Feed Proto3 packet: {exc}"
+        ) from exc
     return {
         "type": resp_type,
         "feeds": feeds,
@@ -414,10 +431,13 @@ def build_upstox_ws_subscription_frame(
 def _f64_to_decimal(val: Any) -> Decimal | None:
     if val is None or isinstance(val, bool):
         return None
-    f = float(val)
-    if f <= 0.0:
+    try:
+        f = float(val)
+    except (OverflowError, TypeError, ValueError):
         return None
-    return Decimal(f"{f:.4f}").normalize()
+    if not math.isfinite(f) or f <= 0.0:
+        return None
+    return Decimal(f"{f:.8f}").normalize()
 
 
 class UpstoxStreamAdapter(MarketStreamPort):
@@ -442,7 +462,7 @@ class UpstoxStreamAdapter(MarketStreamPort):
         self._recovery_required = False
         self._seq = 0
         self._subscribed: set[str] = set()
-        self._last_filled_by_order: dict[str, Decimal] = {}
+        self._last_filled_by_order: OrderedDict[str, Decimal] = OrderedDict()
         self._events: deque[StreamEventEnvelope] = deque(maxlen=self._capacity)
 
     @property
@@ -461,6 +481,7 @@ class UpstoxStreamAdapter(MarketStreamPort):
                 self._epoch = f"upstox-epoch-{uuid.uuid4().hex[:12]}"
                 self._seq = 0
                 self._recovery_required = False
+                self._last_filled_by_order.clear()
                 self._events.clear()
                 self._started = True
 
@@ -471,6 +492,10 @@ class UpstoxStreamAdapter(MarketStreamPort):
     def mark_disconnected(self) -> None:
         with self._lock:
             self._recovery_required = True
+
+    def mark_reconciled(self) -> None:
+        with self._lock:
+            self._recovery_required = False
 
     def subscribe(self, topics: Sequence[str], *, ack_timeout_sec: float = 5.0) -> tuple[str, ...]:
         del ack_timeout_sec
@@ -538,7 +563,18 @@ class UpstoxStreamAdapter(MarketStreamPort):
     ) -> tuple[StreamEventEnvelope, ...]:
         """Ingest an official `wss://api.upstox.com/v2/feed/portfolio-stream-feed` JSON frame."""
         if isinstance(frame, str | bytes):
-            parsed = json.loads(frame.decode("utf-8") if isinstance(frame, bytes) else frame)
+            raw_bytes = frame.encode("utf-8") if isinstance(frame, str) else bytes(frame)
+            if len(raw_bytes) > UPSTOX_MAX_WS_FRAME_BYTES:
+                raise MalformedPayloadError(
+                    f"[{self._route}] Portfolio Stream frame exceeds "
+                    f"{UPSTOX_MAX_WS_FRAME_BYTES} bytes"
+                )
+            try:
+                parsed = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise MalformedPayloadError(
+                    f"[{self._route}] Malformed Portfolio Stream JSON frame: {exc}"
+                ) from exc
         else:
             parsed = frame
         if not isinstance(parsed, Mapping):
@@ -587,9 +623,10 @@ class UpstoxStreamAdapter(MarketStreamPort):
                 venue_extensions={"exchange": "UPSTOX", "update_type": update_type},
             )
             with self._lock:
+                pos_seq = self._seq + 1
                 return (
                     self._append_envelope_locked(
-                        dedup_key=f"{update_type}:{canon}:{qty_dec}:{ltp_px}",
+                        dedup_key=f"{update_type}:{canon}:{qty_dec}:{ltp_px}:{pos_seq}",
                         payload=pos_snap,
                         coalesceable=False,
                         occurred_at=now_utc,
@@ -615,8 +652,11 @@ class UpstoxStreamAdapter(MarketStreamPort):
 
         emitted: list[StreamEventEnvelope] = []
         with self._lock:
+            ord_seq = self._seq + 1
             ord_env = self._append_envelope_locked(
-                dedup_key=f"order:{oid}:{ord_snap.status.value}:{ord_snap.filled_quantity}",
+                dedup_key=(
+                    f"order:{oid}:{ord_snap.status.value}:{ord_snap.filled_quantity}:{ord_seq}"
+                ),
                 payload=ord_snap,
                 coalesceable=False,
                 occurred_at=ord_snap.updated_at_utc,
@@ -627,6 +667,9 @@ class UpstoxStreamAdapter(MarketStreamPort):
             delta_qty = ord_snap.filled_quantity - prev_filled
             if ord_snap.filled_quantity > prev_filled:
                 self._last_filled_by_order[oid] = ord_snap.filled_quantity
+                self._last_filled_by_order.move_to_end(oid)
+                while len(self._last_filled_by_order) > _MAX_TRACKED_WS_ORDERS:
+                    self._last_filled_by_order.popitem(last=False)
                 fill_px = ord_snap.avg_fill_price or ord_snap.price or Decimal("0")
                 if fill_px > Decimal("0") and delta_qty > Decimal("0"):
                     fid = f"{oid}:{ord_snap.filled_quantity}"
@@ -679,22 +722,22 @@ class UpstoxStreamAdapter(MarketStreamPort):
 
             if isinstance(feed_val.get("ltpc"), Mapping):
                 ltpc_map = feed_val["ltpc"]
-            elif isinstance(feed_val.get("fullFeed"), Mapping):
+            if isinstance(feed_val.get("fullFeed"), Mapping):
                 ff = feed_val["fullFeed"]
                 if isinstance(ff.get("marketFF"), Mapping):
                     mff = ff["marketFF"]
-                    if isinstance(mff.get("ltpc"), Mapping):
+                    if isinstance(mff.get("ltpc"), Mapping) and not ltpc_map:
                         ltpc_map = mff["ltpc"]
                     ml = mff.get("marketLevel")
                     if isinstance(ml, Mapping) and isinstance(ml.get("bidAskQuote"), list):
                         quote_rows = ml["bidAskQuote"]
                 elif isinstance(ff.get("indexFF"), Mapping):
                     iff = ff["indexFF"]
-                    if isinstance(iff.get("ltpc"), Mapping):
+                    if isinstance(iff.get("ltpc"), Mapping) and not ltpc_map:
                         ltpc_map = iff["ltpc"]
             elif isinstance(feed_val.get("firstLevelWithGreeks"), Mapping):
                 flg = feed_val["firstLevelWithGreeks"]
-                if isinstance(flg.get("ltpc"), Mapping):
+                if isinstance(flg.get("ltpc"), Mapping) and not ltpc_map:
                     ltpc_map = flg["ltpc"]
                 if isinstance(flg.get("firstDepth"), Mapping):
                     quote_rows = [flg["firstDepth"]]
@@ -707,8 +750,8 @@ class UpstoxStreamAdapter(MarketStreamPort):
             )
             ltp_dec = _f64_to_decimal(ltpc_map.get("ltp"))
 
-            bids: list[tuple[Decimal, Decimal]] = []
-            asks: list[tuple[Decimal, Decimal]] = []
+            agg_bids: dict[Decimal, Decimal] = {}
+            agg_asks: dict[Decimal, Decimal] = {}
             for q in quote_rows:
                 if not isinstance(q, Mapping):
                     continue
@@ -717,11 +760,14 @@ class UpstoxStreamAdapter(MarketStreamPort):
                 ap = _f64_to_decimal(q.get("askP"))
                 aq = to_decimal(q.get("askQ"), "0")
                 if bp is not None and bq > Decimal("0"):
-                    bids.append((bp, bq))
+                    agg_bids[bp] = agg_bids.get(bp, Decimal("0")) + bq
                 if ap is not None and aq > Decimal("0"):
-                    asks.append((ap, aq))
-            bids.sort(key=lambda lv: lv[0], reverse=True)
-            asks.sort(key=lambda lv: lv[0])
+                    agg_asks[ap] = agg_asks.get(ap, Decimal("0")) + aq
+            bids = sorted(agg_bids.items(), key=lambda lv: lv[0], reverse=True)
+            asks = sorted(agg_asks.items(), key=lambda lv: lv[0])
+            if bids and asks and bids[0][0] >= asks[0][0]:
+                bids = []
+                asks = []
 
             if ltp_dec is None and not bids and not asks:
                 continue
@@ -738,15 +784,17 @@ class UpstoxStreamAdapter(MarketStreamPort):
             )
             dedup_ts = str(ltt_raw or int(obs_utc.timestamp() * 1000))
             with self._lock:
+                tk_seq = self._seq + 1
                 emitted.append(
                     self._append_envelope_locked(
-                        dedup_key=f"tk:{canon}:{dedup_ts}",
+                        dedup_key=f"tk:{canon}:{dedup_ts}:{tk_seq}",
                         payload=tk,
                         coalesceable=True,
                         occurred_at=obs_utc,
                     )
                 )
                 if bids or asks:
+                    ob_seq = self._seq + 1
                     ob = OrderBookSnapshot(
                         route=self._route,
                         symbol=canon,
@@ -756,7 +804,7 @@ class UpstoxStreamAdapter(MarketStreamPort):
                     )
                     emitted.append(
                         self._append_envelope_locked(
-                            dedup_key=f"ob:{canon}:{dedup_ts}",
+                            dedup_key=f"ob:{canon}:{dedup_ts}:{ob_seq}",
                             payload=ob,
                             coalesceable=True,
                             occurred_at=obs_utc,
