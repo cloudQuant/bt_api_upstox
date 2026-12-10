@@ -74,7 +74,7 @@ from bt_api_upstox.normalization import (
     to_decimal,
     validate_upstox_quantity_unit,
 )
-from bt_api_upstox.symbol_codec import UpstoxSymbolCodec
+from bt_api_upstox.symbol_codec import UpstoxSymbolCodec, is_commodity_lot_segment
 
 __all__ = [
     "UPSTOX_MAX_CLIENT_ORDER_ID_LEN",
@@ -199,7 +199,7 @@ def project_upstox_order_snapshot(
     fallback_side: OrderSide = OrderSide.BUY,
     fallback_order_type: OrderType | None = None,
     fallback_qty: Decimal | None = None,
-    fallback_quantity_unit: QuantityUnit = "shares",
+    fallback_quantity_unit: QuantityUnit | None = None,
     fallback_price: Decimal | None = None,
     fallback_filled_qty: Decimal | None = None,
     fallback_avg_fill_price: Decimal | None = None,
@@ -322,7 +322,11 @@ def project_upstox_order_snapshot(
         status=status,
         quantity=orig_qty,
         filled_quantity=filled_qty,
-        quantity_unit=fallback_quantity_unit,
+        quantity_unit=(
+            fallback_quantity_unit
+            if fallback_quantity_unit is not None
+            else ("lots" if is_commodity_lot_segment(canon_sym) else "shares")
+        ),
         price=price,
         avg_fill_price=avg_fill_px,
         position_effect=position_effect,
@@ -1270,7 +1274,7 @@ class UpstoxDirectWriteProvider:
             fallback_side=prior.side if prior is not None else OrderSide.BUY,
             fallback_order_type=prior.order_type if prior is not None else OrderType.LIMIT,
             fallback_qty=prior.quantity if prior is not None else Decimal("0"),
-            fallback_quantity_unit=prior.quantity_unit if prior is not None else "shares",
+            fallback_quantity_unit=prior.quantity_unit if prior is not None else None,
             fallback_price=prior.price if prior is not None else None,
             fallback_filled_qty=prior.filled_quantity if prior is not None else Decimal("0"),
             fallback_avg_fill_price=prior.avg_fill_price if prior is not None else None,

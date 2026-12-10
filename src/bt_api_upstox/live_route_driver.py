@@ -245,7 +245,7 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
             )
 
         self._specs: dict[str, InstrumentSpec] = build_default_upstox_specs("STK")
-        self._specs_fetched_at: float | None = None
+        self._specs_fetched_at_by_exch: dict[str, float] = {}
         self._specs_ttl_sec: float = max(
             0.0, float(to_decimal(self._options.get("specs_cache_ttl_sec", "600"), "600"))
         )
@@ -256,7 +256,7 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
         )
         self._tickers: OrderedDict[str, TickerSnapshot] = OrderedDict()
         self._books: OrderedDict[str, OrderBookSnapshot] = OrderedDict()
-        self._bars: dict[tuple[str, str], tuple[BarSnapshot, ...]] = {}
+        self._bars: OrderedDict[tuple[str, str], tuple[BarSnapshot, ...]] = OrderedDict()
         self._subscribed: set[str] = set()
 
         # Local paper state
@@ -362,6 +362,7 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
         return self._codec.to_native_symbol(symbol)
 
     def subscribe_symbols_batch(self, symbols: Sequence[str]) -> tuple[str, ...]:
+        self._ensure_open()
         added: list[str] = []
         with self._lock:
             for sym in symbols:
@@ -403,6 +404,7 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
     # Offline / Local Paper Deterministic Seeding Hooks
     # ------------------------------------------------------------------
     def seed_ticker(self, ticker: TickerSnapshot) -> None:
+        self._ensure_open()
         canon = self.canonical_symbol(ticker.symbol)
         if (
             ticker.bid_price is not None
@@ -433,12 +435,25 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
             self._emit_event(strategy_scope=scope, payload=ev, allow_coalesce=False)
 
     def seed_orderbook(self, book: OrderBookSnapshot) -> None:
+        self._ensure_open()
         canon = self.canonical_symbol(book.symbol)
+        for px, qty in (*book.bids, *book.asks):
+            if px <= Decimal("0") or qty <= Decimal("0"):
+                raise ContractError(
+                    f"[{self.descriptor.route_key}] OrderBook levels require price > 0 and qty > 0"
+                )
+        bids_sorted = tuple(sorted(book.bids, key=lambda lv: lv[0], reverse=True))
+        asks_sorted = tuple(sorted(book.asks, key=lambda lv: lv[0]))
+        if bids_sorted and asks_sorted and bids_sorted[0][0] >= asks_sorted[0][0]:
+            raise ContractError(
+                f"[{self.descriptor.route_key}] Crossed OrderBook on {canon}: "
+                f"best_bid={bids_sorted[0][0]} >= best_ask={asks_sorted[0][0]}"
+            )
         normalized = OrderBookSnapshot(
             route=self.descriptor.route_key,
             symbol=canon,
-            bids=book.bids,
-            asks=book.asks,
+            bids=bids_sorted,
+            asks=asks_sorted,
             sequence=book.sequence,
             observed_at_utc=book.observed_at_utc,
         )
@@ -446,12 +461,18 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
             self._cache_put_locked(self._books, canon, normalized)
 
     def seed_bars(self, symbol: str, timeframe: str, bars: Sequence[BarSnapshot]) -> None:
+        self._ensure_open()
         canon = self.canonical_symbol(symbol)
         tf_spec = normalize_upstox_timeframe(timeframe)
+        bar_key = (canon, tf_spec.canonical)
         with self._lock:
-            self._bars[(canon, tf_spec.canonical)] = tuple(bars)
+            self._bars[bar_key] = tuple(bars)
+            self._bars.move_to_end(bar_key)
+            while len(self._bars) > _MAX_SNAPSHOT_CACHE:
+                self._bars.popitem(last=False)
 
     def seed_balances(self, balances: Sequence[BalanceSnapshot]) -> None:
+        self._ensure_open()
         with self._lock:
             for b in balances:
                 if b.currency.upper() == "INR":
@@ -462,6 +483,7 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
                     }
 
     def seed_positions(self, positions: Sequence[PositionSnapshot]) -> None:
+        self._ensure_open()
         with self._lock:
             self._paper_positions.clear()
             for p in positions:
@@ -564,11 +586,11 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
         if self.is_remote_backend:
             now_mono = time.monotonic()
             with self._lock:
+                last_fetched = self._specs_fetched_at_by_exch.get(exch_file)
                 fresh = (
                     not force_refresh
-                    and self._specs_fetched_at is not None
-                    and (now_mono - self._specs_fetched_at) < self._specs_ttl_sec
-                    and canon in self._specs
+                    and last_fetched is not None
+                    and (now_mono - last_fetched) < self._specs_ttl_sec
                 )
             if not fresh and (
                 force_refresh
@@ -582,24 +604,22 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
                     projected = parse_upstox_instruments_json(
                         json_text,
                         market_type="STK",
-                        target_instrument_key=canon,
                     )
                     with self._lock:
                         for sp in projected:
                             self._specs[sp.instrument_id.canonical_symbol] = sp
-                        self._specs_fetched_at = time.monotonic()
+                        self._specs_fetched_at_by_exch[exch_file] = time.monotonic()
                 else:
                     with contextlib.suppress(Exception):
                         json_text = self._feed.download_instruments_json(exch_file)
-                        for sp in parse_upstox_instruments_json(
+                        projected = parse_upstox_instruments_json(
                             json_text,
                             market_type="STK",
-                            target_instrument_key=canon,
-                        ):
-                            with self._lock:
-                                self._specs[sp.instrument_id.canonical_symbol] = sp
+                        )
                         with self._lock:
-                            self._specs_fetched_at = time.monotonic()
+                            for sp in projected:
+                                self._specs[sp.instrument_id.canonical_symbol] = sp
+                            self._specs_fetched_at_by_exch[exch_file] = time.monotonic()
 
         with self._lock:
             existing = self._specs.get(canon)
@@ -1123,7 +1143,7 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
                     continue
                 side = (
                     OrderSide.SELL
-                    if str(row.get("transaction_type") or "").strip().upper() == "SELL"
+                    if str(row.get("transaction_type") or "").strip().upper() in {"SELL", "S"}
                     else OrderSide.BUY
                 )
                 coid = self._direct_writer.lookup_client_order_id(oid, account_id=account_id)
@@ -1279,6 +1299,7 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
         return None
 
     def export_hot_state(self) -> dict[str, Any]:
+        self._ensure_open()
         env_info = self._feed.get_environment_info()
         with self._lock:
             return {
@@ -1293,6 +1314,7 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
             }
 
     def raw_target(self) -> object:
+        self._ensure_open()
         return self._feed
 
     def close(self) -> None:

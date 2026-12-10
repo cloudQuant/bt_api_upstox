@@ -864,3 +864,197 @@ def test_bhs07_paper_atomic_amend_lock_symbol_guards_stop_orders_and_mtm_pnl() -
             )
         )
         assert driver.fetch_positions("PAPER-U1") == ()
+
+
+def test_bhs08_driver_closed_guards_crossed_book_per_exchange_specs_and_commodity_lots() -> None:
+    import json
+    from datetime import UTC, datetime
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    from bt_api_base.contracts.models import (
+        OrderBookSnapshot,
+        OrderSide,
+        TickerSnapshot,
+    )
+
+    from bt_api_upstox.live_route_driver import UpstoxLiveRouteDriver
+    from bt_api_upstox.manifest import build_manifest
+
+    manifest = build_manifest()
+    desc = manifest.routes["UPSTOX___STK"]
+
+    # 1. Per-exchange BOD TTL cache + commodity `"lots"` parity + `"S"` fill side
+    bod_downloads: dict[str, int] = {}
+
+    def _mock_remote(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/NSE.json.gz"):
+            bod_downloads["NSE"] = bod_downloads.get("NSE", 0) + 1
+            return httpx.Response(
+                200,
+                content=gzip.compress(
+                    json.dumps(
+                        [
+                            {
+                                "instrument_key": "NSE_EQ|INE669E01016",
+                                "tick_size": 5.0,
+                                "lot_size": 1,
+                            },
+                            {
+                                "instrument_key": "NSE_EQ|INE002A01018",
+                                "tick_size": 5.0,
+                                "lot_size": 1,
+                            },
+                        ]
+                    ).encode("utf-8")
+                ),
+            )
+        if path.endswith("/MCX.json.gz"):
+            bod_downloads["MCX"] = bod_downloads.get("MCX", 0) + 1
+            return httpx.Response(
+                200,
+                content=gzip.compress(
+                    json.dumps(
+                        [
+                            {
+                                "instrument_key": "MCX_FO|432110",
+                                "tick_size": 100.0,
+                                "lot_size": 1,
+                                "qty_multiplier": 100,
+                            }
+                        ]
+                    ).encode("utf-8")
+                ),
+            )
+        if path == "/v2/order/retrieve-all":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": [
+                        {
+                            "order_id": "MCX-ORD-1",
+                            "instrument_token": "MCX_FO|432110",
+                            "transaction_type": "BUY",
+                            "order_type": "LIMIT",
+                            "status": "open",
+                            "quantity": 2,
+                            "filled_quantity": 0,
+                            "price": 76500.0,
+                            "order_timestamp": "2026-11-13 10:00:00",
+                        }
+                    ],
+                },
+            )
+        if path == "/v2/order/details":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": {
+                        "order_id": "MCX-ORD-1",
+                        "instrument_token": "MCX_FO|432110",
+                        "transaction_type": "BUY",
+                        "order_type": "LIMIT",
+                        "status": "open",
+                        "quantity": 2,
+                        "filled_quantity": 0,
+                        "price": 76500.0,
+                        "order_timestamp": "2026-11-13 10:00:00",
+                    },
+                },
+            )
+        if path == "/v2/order/trades/get-trades-for-day":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": [
+                        {
+                            "trade_id": "MCX-TRD-9",
+                            "order_id": "MCX-ORD-1",
+                            "instrument_token": "MCX_FO|432110",
+                            "transaction_type": "S",
+                            "average_price": 76510.0,
+                            "quantity": 2,
+                            "exchange_timestamp": "2026-11-13 10:01:00",
+                        }
+                    ],
+                },
+            )
+        raise AssertionError(f"Unexpected path: {path}")
+
+    with UpstoxRequestDataStock(
+        environment="live",
+        access_token="eyJ.live.tok",
+        transport=httpx.MockTransport(_mock_remote),
+    ) as feed:
+        rc_live = SimpleNamespace(
+            account_id="UPX881920",
+            environment="live",
+            write_enabled=False,
+            options={"specs_cache_ttl_sec": "600"},
+        )
+        driver = UpstoxLiveRouteDriver(
+            manifest=manifest,
+            descriptor=desc,
+            route_config=rc_live,
+            feed=feed,
+        )
+        _ = driver.get_instrument_spec("NSE_EQ|INE669E01016")
+        _ = driver.get_instrument_spec("NSE_EQ|INE002A01018")
+        assert bod_downloads["NSE"] == 1
+
+        mcx_spec = driver.get_instrument_spec("MCX_FO|432110")
+        assert bod_downloads["MCX"] == 1
+        assert mcx_spec.native_quantity_unit == "lots"
+
+        open_ords = driver.fetch_open_orders("UPX881920")
+        assert len(open_ords) == 1
+        assert open_ords[0].quantity_unit == "lots"
+
+        got_ord = driver.get_order("UPX881920", "MCX_FO|432110", order_id="MCX-ORD-1")
+        assert got_ord is not None and got_ord.quantity_unit == "lots"
+
+        fills, _cur = driver.fetch_fills("UPX881920")
+        assert len(fills) == 1
+        assert fills[0].quantity_unit == "lots"
+        assert fills[0].side == OrderSide.SELL
+
+        # 2. `seed_orderbook` rejects crossed levels before close
+        now_t = datetime.now(UTC)
+        with pytest.raises(ContractError, match="Crossed OrderBook"):
+            driver.seed_orderbook(
+                OrderBookSnapshot(
+                    route="UPSTOX___STK",
+                    symbol="NSE_EQ|INE669E01016",
+                    bids=((Decimal("13.00"), Decimal("10")),),
+                    asks=((Decimal("12.95"), Decimal("10")),),
+                    observed_at_utc=now_t,
+                )
+            )
+
+        # 3. Lifecycle guard rejects all seeding / metadata calls after `close()`
+        driver.close()
+        with pytest.raises(ContractError, match="closed"):
+            driver.subscribe_symbols_batch(["NSE_EQ|INE669E01016"])
+        with pytest.raises(ContractError, match="closed"):
+            driver.seed_ticker(
+                TickerSnapshot(
+                    route="UPSTOX___STK",
+                    symbol="NSE_EQ|INE669E01016",
+                    last_price=Decimal("12.95"),
+                    observed_at_utc=now_t,
+                )
+            )
+        with pytest.raises(ContractError, match="closed"):
+            driver.seed_bars("NSE_EQ|INE669E01016", "1d", ())
+        with pytest.raises(ContractError, match="closed"):
+            driver.seed_balances(())
+        with pytest.raises(ContractError, match="closed"):
+            driver.seed_positions(())
+        with pytest.raises(ContractError, match="closed"):
+            _ = driver.export_hot_state()
+        with pytest.raises(ContractError, match="closed"):
+            _ = driver.raw_target()
