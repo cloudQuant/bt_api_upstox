@@ -307,10 +307,52 @@ class UpstoxErrorTranslator(DeclarativeErrorTranslator):
         )
 
 
+_AMBIGUOUS_CODE_LOWER: frozenset[str] = frozenset(
+    {
+        "upstox_error",
+        "gateway_timeout",
+        "bad_gateway",
+        "service_unavailable",
+        "internal_server_error",
+        "request_timeout",
+        "timeout",
+    }
+)
+
+
+def _is_ambiguous_write_error(
+    norm_code: str,
+    message: str,
+    *,
+    http_status: int | None = None,
+) -> bool:
+    if http_status is not None and (http_status == 408 or http_status >= 500):
+        return True
+    if norm_code in UPSTOX_AMBIGUOUS_WRITE_CODES:
+        return True
+    if norm_code.startswith(("UDAPI5", "UDAPI1005")):
+        return True
+    if norm_code.lower() in _AMBIGUOUS_CODE_LOWER:
+        return True
+    low_msg = message.lower()
+    return any(
+        phrase in low_msg
+        for phrase in (
+            "timed out",
+            "gateway timeout",
+            "bad gateway",
+            "service unavailable",
+            "temporarily unavailable",
+            "internal server error",
+        )
+    )
+
+
 def classify_upstox_error(
     payload: Any,
     *,
     binding: CredentialBinding | None = None,
+    http_status: int | None = None,
 ) -> ClassifiedUpstoxError | None:
     """Classify an Upstox error payload into definite-reject vs `EXECUTION_UNKNOWN` semantics."""
     extracted = extract_upstox_error_fields(payload)
@@ -320,20 +362,37 @@ def classify_upstox_error(
     norm_code = raw_code.upper() if raw_code.upper().startswith("UDAPI") else raw_code
     safe_msg = redact_upstox_sensitive_data(raw_msg, binding)
 
+    eff_status = (
+        int(http_status)
+        if (isinstance(http_status, int) and not isinstance(http_status, bool))
+        else None
+    )
+    is_ambiguous = _is_ambiguous_write_error(norm_code, safe_msg, http_status=eff_status)
+
     mapped = UpstoxErrorTranslator.ERROR_MAP.get(norm_code)
-    default_unified = (
-        mapped[0]
-        if (mapped is not None and mapped[0] is not None)
-        else (
-            UnifiedErrorCode.INVALID_PARAMETER
-            if norm_code.startswith("UDAPI1") and norm_code not in UPSTOX_AMBIGUOUS_WRITE_CODES
+    if is_ambiguous:
+        low_all = f"{norm_code} {safe_msg}".lower()
+        default_unified = (
+            UnifiedErrorCode.NETWORK_TIMEOUT
+            if (eff_status == 408 or "timeout" in low_all or "timed out" in low_all)
             else UnifiedErrorCode.INTERNAL_ERROR
         )
+    else:
+        default_unified = (
+            mapped[0]
+            if (mapped is not None and mapped[0] is not None)
+            else (
+                UnifiedErrorCode.INVALID_PARAMETER
+                if norm_code.startswith("UDAPI1")
+                else UnifiedErrorCode.INTERNAL_ERROR
+            )
+        )
+    unified_code = (
+        default_unified
+        if is_ambiguous
+        else _refine_message_unified_code(norm_code, safe_msg, default_unified)
     )
-    unified_code = _refine_message_unified_code(norm_code, safe_msg, default_unified)
-
-    is_ambiguous = norm_code in UPSTOX_AMBIGUOUS_WRITE_CODES or norm_code == "UPSTOX_ERROR"
-    is_auth = (
+    is_auth = not is_ambiguous and (
         norm_code in UPSTOX_AUTH_ERROR_CODES or unified_code == UnifiedErrorCode.INVALID_API_KEY
     )
     return ClassifiedUpstoxError(
@@ -353,6 +412,11 @@ def extract_upstox_error_from_exception(
     binding: CredentialBinding | None = None,
 ) -> ClassifiedUpstoxError | None:
     """Extract structured Upstox `UDAPI*` error fields from an HTTP `RequestFailedError`."""
+    raw_sc = getattr(exc, "status_code", None)
+    sc: int | None = None
+    if isinstance(raw_sc, int) and not isinstance(raw_sc, bool):
+        sc = raw_sc
+
     body_text = getattr(exc, "response_text", None) or getattr(exc, "body", None)
     candidates: list[str] = []
     if isinstance(body_text, str) and body_text.strip():
@@ -369,14 +433,26 @@ def extract_upstox_error_from_exception(
         except ValueError:
             parsed = None
         if parsed is not None:
-            classified = classify_upstox_error(parsed, binding=binding)
+            classified = classify_upstox_error(parsed, binding=binding, http_status=sc)
             if classified is not None:
                 return classified
 
-    status_code = getattr(exc, "status_code", None)
-    if status_code is not None:
-        sc = int(status_code)
+    if sc is not None:
         safe = redact_upstox_sensitive_data(msg_str, binding)
+        if sc == 408 or sc >= 500:
+            return ClassifiedUpstoxError(
+                code=f"HTTP_{sc}",
+                property_path="",
+                message=safe,
+                unified_code=(
+                    UnifiedErrorCode.NETWORK_TIMEOUT
+                    if sc == 408
+                    else UnifiedErrorCode.INTERNAL_ERROR
+                ),
+                definite_reject=False,
+                execution_unknown=True,
+                is_auth_error=False,
+            )
         if sc == 401:
             return ClassifiedUpstoxError(
                 code="UDAPI100050",

@@ -67,6 +67,7 @@ from bt_api_upstox.errors import (
 from bt_api_upstox.feeds.stock import UpstoxRequestDataStock
 from bt_api_upstox.normalization import (
     derive_upstox_order_tag,
+    normalize_upstox_order_type,
     normalize_upstox_product_code,
     parse_upstox_timestamp_utc,
     resolve_upstox_order_quantity,
@@ -495,6 +496,14 @@ class UpstoxDirectWriteProvider:
                     ev_acct = (evicted_snap.account_id, evicted_coid)
                     if self._order_id_by_acct_coid.get(ev_acct) == evicted_oid:
                         self._order_id_by_acct_coid.pop(ev_acct, None)
+                    for cand_tag in {
+                        str(evicted_snap.venue_extensions.get("tag") or "").strip(),
+                        derive_upstox_order_tag(evicted_coid),
+                    }:
+                        if cand_tag:
+                            t_key = (evicted_snap.account_id, cand_tag)
+                            if self._order_id_by_tag.get(t_key) == evicted_oid:
+                                self._order_id_by_tag.pop(t_key, None)
 
     def _redact(self, msg: object) -> str:
         return redact_upstox_sensitive_data(str(msg), self._feed.credential_binding)
@@ -553,8 +562,9 @@ class UpstoxDirectWriteProvider:
                 if extracted.execution_unknown:
                     return self._unknown(grant, native_id, extracted.code, extracted.message)
                 return self._reject(grant, native_id, extracted.code, extracted.message)
-            sc = getattr(exc, "status_code", None)
-            if sc is not None and (int(sc) >= 500 or int(sc) == 408):
+            raw_sc = getattr(exc, "status_code", None)
+            sc = raw_sc if (isinstance(raw_sc, int) and not isinstance(raw_sc, bool)) else None
+            if sc is not None and (sc >= 500 or sc == 408):
                 return self._unknown(grant, native_id, f"HTTP_{sc}", exc)
             return self._reject(
                 grant,
@@ -682,17 +692,39 @@ class UpstoxDirectWriteProvider:
     ) -> tuple[str, str] | None:
         if spec is None or spec.tick_size <= Decimal("0"):
             return None
-        if price is not None and (price % spec.tick_size) != Decimal("0"):
+        if price is not None and price > Decimal("0") and (price % spec.tick_size) != Decimal("0"):
             return (
                 "UDAPI100038",
                 f"Order price {price} is not aligned to tick_size {spec.tick_size}",
             )
-        if stop_price is not None and (stop_price % spec.tick_size) != Decimal("0"):
+        if (
+            stop_price is not None
+            and stop_price > Decimal("0")
+            and (stop_price % spec.tick_size) != Decimal("0")
+        ):
             return (
                 "UDAPI100038",
                 f"Trigger price {stop_price} is not aligned to tick_size {spec.tick_size}",
             )
         return None
+
+    @staticmethod
+    def _parse_disclosed_quantity(raw_disc: Any, *, wire_qty: int) -> int:
+        if raw_disc is None:
+            return 0
+        if isinstance(raw_disc, bool):
+            raise ContractError("[UPSTOX] disclosed_quantity must not be a boolean")
+        disc_dec = to_decimal(raw_disc, default=None)
+        if disc_dec < Decimal("0") or disc_dec != disc_dec.to_integral_value():
+            raise ContractError(
+                f"[UPSTOX] disclosed_quantity must be a non-negative integer, got {raw_disc!r}"
+            )
+        disc_int = int(disc_dec)
+        if disc_int > wire_qty:
+            raise ContractError(
+                f"[UPSTOX] disclosed_quantity ({disc_int}) cannot exceed quantity ({wire_qty})"
+            )
+        return disc_int
 
     def _resolve_order_id_from_tag(
         self,
@@ -755,13 +787,33 @@ class UpstoxDirectWriteProvider:
         except (CapabilityNotSupportedError, ContractError) as exc:
             return self._reject(grant, native_id, "UDAPI100038", exc)
 
-        px_err = self._validate_price_against_spec(request.price, request.stop_price, spec)
-        if px_err is not None:
-            return self._reject(grant, native_id, px_err[0], px_err[1])
+        if request.order_type in {OrderType.LIMIT, OrderType.STOP_LIMIT}:
+            if request.price is None or request.price <= Decimal("0"):
+                return self._reject(
+                    grant,
+                    native_id,
+                    "UDAPI100038",
+                    f"{request.order_type.value} order requires price > 0",
+                )
+        elif (
+            request.order_type in {OrderType.MARKET, OrderType.STOP_MARKET}
+            and request.price is not None
+            and request.price != Decimal("0")
+        ):
+            return self._reject(
+                grant,
+                native_id,
+                "UDAPI100038",
+                f"{request.order_type.value} order must not set a non-zero limit price",
+            )
 
         if request.order_type == OrderType.STOP_LIMIT:
             upx_otype = "SL"
-            trig_px = request.stop_price or to_decimal(ext.get("trigger_price"), "0")
+            trig_px = (
+                request.stop_price
+                if request.stop_price is not None
+                else to_decimal(ext.get("trigger_price"), "0")
+            )
             if trig_px <= Decimal("0"):
                 return self._reject(
                     grant,
@@ -771,7 +823,11 @@ class UpstoxDirectWriteProvider:
                 )
         elif request.order_type == OrderType.STOP_MARKET:
             upx_otype = "SL-M"
-            trig_px = request.stop_price or to_decimal(ext.get("trigger_price"), "0")
+            trig_px = (
+                request.stop_price
+                if request.stop_price is not None
+                else to_decimal(ext.get("trigger_price"), "0")
+            )
             if trig_px <= Decimal("0"):
                 return self._reject(
                     grant,
@@ -786,8 +842,27 @@ class UpstoxDirectWriteProvider:
             upx_otype = "LIMIT"
             trig_px = Decimal("0")
 
+        px_err = self._validate_price_against_spec(
+            request.price if upx_otype in {"LIMIT", "SL"} else None,
+            trig_px if upx_otype in {"SL", "SL-M"} else None,
+            spec,
+        )
+        if px_err is not None:
+            return self._reject(grant, native_id, px_err[0], px_err[1])
+
+        try:
+            disc_qty = self._parse_disclosed_quantity(
+                ext.get("disclosed_quantity", 0), wire_qty=wire_qty
+            )
+        except ContractError as disc_exc:
+            return self._reject(grant, native_id, "UDAPI100038", disc_exc)
+
         validity = "IOC" if request.time_in_force == TimeInForce.IOC else "DAY"
         raw_mp = ext.get("market_protection")
+        if isinstance(raw_mp, bool):
+            return self._reject(
+                grant, native_id, "UDAPI100038", "market_protection must not be a boolean"
+            )
         mp_val = int(raw_mp) if raw_mp is not None else None
 
         with self._feed.track_wire_entry() as wire_state:
@@ -801,7 +876,7 @@ class UpstoxDirectWriteProvider:
                     validity=validity,
                     price=request.price if request.price is not None else Decimal("0"),
                     trigger_price=trig_px,
-                    disclosed_quantity=int(ext.get("disclosed_quantity", 0)),
+                    disclosed_quantity=disc_qty,
                     is_amo=bool(ext.get("is_amo", False)),
                     tag=tag_str,
                     market_protection=mp_val,
@@ -905,6 +980,13 @@ class UpstoxDirectWriteProvider:
             client_order_id=request.client_order_id,
             account_id=native_id.account_id,
         )
+        if prior is not None and canon_sym != prior.symbol:
+            return self._reject(
+                grant,
+                native_id,
+                "ORDER_SYMBOL_MISMATCH",
+                f"Amend symbol {canon_sym!r} != tracked order symbol {prior.symbol!r}",
+            )
         remote_row: Mapping[str, Any] = {}
         if prior is None:
             with contextlib.suppress(Exception):
@@ -913,6 +995,17 @@ class UpstoxDirectWriteProvider:
                 ).get_input_data()
                 if not is_upstox_payload_error(detail_raw):
                     remote_row = extract_upstox_order_row(detail_raw, target_order_id=target_oid)
+
+        ext = request.venue_extensions
+        raw_otype_in = (
+            ext.get("new_order_type")
+            or remote_row.get("order_type")
+            or (prior.order_type.value if prior is not None else "LIMIT")
+        )
+        try:
+            raw_otype = normalize_upstox_order_type(str(raw_otype_in))
+        except ContractError as ot_exc:
+            return self._reject(grant, native_id, "UDAPI100038", ot_exc)
 
         eff_price = (
             request.new_price
@@ -923,6 +1016,34 @@ class UpstoxDirectWriteProvider:
                 else to_decimal(remote_row.get("price"), "0")
             )
         )
+        if raw_otype in {"LIMIT", "SL"} and eff_price <= Decimal("0"):
+            return self._reject(
+                grant,
+                native_id,
+                "UDAPI100038",
+                f"Amended {raw_otype} order requires price > 0, got {eff_price}",
+            )
+        if (
+            raw_otype in {"MARKET", "SL-M"}
+            and request.new_price is not None
+            and request.new_price != Decimal("0")
+        ):
+            return self._reject(
+                grant,
+                native_id,
+                "UDAPI100038",
+                f"Amended {raw_otype} order must not specify non-zero new_price",
+            )
+
+        eff_trig = to_decimal(ext.get("trigger_price", remote_row.get("trigger_price", "0")), "0")
+        if raw_otype in {"SL", "SL-M"} and eff_trig <= Decimal("0"):
+            return self._reject(
+                grant,
+                native_id,
+                "UDAPI100038",
+                f"Amended {raw_otype} order requires trigger_price > 0",
+            )
+
         eff_qty = (
             request.new_quantity
             if request.new_quantity is not None
@@ -955,29 +1076,19 @@ class UpstoxDirectWriteProvider:
             wire_qty, snap_qty = resolve_upstox_order_quantity(
                 dummy_req, spec, canonical_symbol=canon_sym
             )
+            disc_qty = self._parse_disclosed_quantity(
+                ext.get("disclosed_quantity", 0), wire_qty=wire_qty
+            )
         except ContractError as exc:
             return self._reject(grant, native_id, "UDAPI100038", exc)
 
-        px_err = self._validate_price_against_spec(eff_price, None, spec)
+        px_err = self._validate_price_against_spec(
+            eff_price if raw_otype in {"LIMIT", "SL"} else None,
+            eff_trig if raw_otype in {"SL", "SL-M"} else None,
+            spec,
+        )
         if px_err is not None:
             return self._reject(grant, native_id, px_err[0], px_err[1])
-
-        ext = request.venue_extensions
-        raw_otype = (
-            str(
-                ext.get("new_order_type")
-                or remote_row.get("order_type")
-                or (prior.order_type.value if prior is not None else "LIMIT")
-            )
-            .strip()
-            .upper()
-        )
-        if raw_otype in {"STOP_LIMIT", "STOP_LOSS"}:
-            raw_otype = "SL"
-        elif raw_otype in {"STOP_MARKET", "STOP_LOSS_MARKET"}:
-            raw_otype = "SL-M"
-        elif raw_otype not in {"LIMIT", "MARKET", "SL", "SL-M"}:
-            raw_otype = "LIMIT"
 
         validity = (
             str(
@@ -996,12 +1107,10 @@ class UpstoxDirectWriteProvider:
                     order_id=target_oid,
                     order_type=raw_otype,
                     quantity=wire_qty,
-                    price=eff_price,
+                    price=eff_price if raw_otype in {"LIMIT", "SL"} else Decimal("0"),
                     validity=validity,
-                    disclosed_quantity=int(ext.get("disclosed_quantity", 0)),
-                    trigger_price=to_decimal(
-                        ext.get("trigger_price", remote_row.get("trigger_price", "0")), "0"
-                    ),
+                    disclosed_quantity=disc_qty,
+                    trigger_price=eff_trig,
                     use_v3=bool(ext.get("use_v3", False)),
                     symbol=canon_sym,
                     algo_name=str(ext["algo_name"]) if ext.get("algo_name") else None,

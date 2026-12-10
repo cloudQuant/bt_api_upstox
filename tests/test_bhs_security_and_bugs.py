@@ -225,3 +225,181 @@ def test_bhs02_lazy_top_level_imports_lazy_engines_context_managers_and_redactio
     assert "SEC1122" not in scrubbed
     assert "shortSeg" not in scrubbed
     assert "UAT_SECRET_77" not in scrubbed
+
+
+def test_bhs03_ambiguous_write_classification_prewire_guards_and_tag_lru_eviction() -> None:
+    from decimal import Decimal
+
+    from bt_api_base.contracts.models import (
+        AmendOrderRequest,
+        OrderLifecycleStatus,
+        OrderRequest,
+        OrderSide,
+        OrderType,
+    )
+    from bt_api_base.contracts.write_safety import WriteAdmissionGrant, WriteStatus
+    from bt_api_base.exceptions import RequestFailedError
+
+    from bt_api_upstox.direct_write_provider import UpstoxDirectWriteProvider
+    from bt_api_upstox.errors import classify_upstox_error, extract_upstox_error_from_exception
+    from bt_api_upstox.symbol_codec import build_default_upstox_specs
+    from tests.conftest import load_golden
+
+    # 1. Gateway timeout / HTTP 502 / HTTP 408 JSON responses MUST classify as EXECUTION_UNKNOWN
+    gw_err = classify_upstox_error(
+        {"status": "error", "error": "gateway_timeout", "message": "upstream timed out"},
+        http_status=504,
+    )
+    assert gw_err is not None
+    assert gw_err.execution_unknown is True
+    assert gw_err.definite_reject is False
+
+    exc_408 = RequestFailedError(
+        venue="UPSTOX",
+        status_code=408,
+        message=(
+            'HTTP 408 {"status":"error","errors":[{"errorCode":"UDAPI504","message":"timeout"}]}'
+        ),
+    )
+    ext_408 = extract_upstox_error_from_exception(exc_408)
+    assert ext_408 is not None
+    assert ext_408.execution_unknown is True
+
+    # 2. Pre-wire validation rejects bad LIMIT/MARKET prices, disclosed_qty, and symbol mismatch
+    wire_hits = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal wire_hits
+        wire_hits += 1
+        return httpx.Response(200, json=load_golden("place_order.json"))
+
+    with UpstoxRequestDataStock(
+        environment="live",
+        access_token="eyJ.live.tok",
+        transport=httpx.MockTransport(_handler),
+    ) as feed:
+        specs = build_default_upstox_specs("STK")
+        writer = UpstoxDirectWriteProvider(feed, max_tracked_orders=16, spec_resolver=specs.get)
+
+        def _grant(coid: str, iid: str) -> WriteAdmissionGrant:
+            nid = writer.reserve_native_identity(account_id="U1", client_order_id=coid)
+            return WriteAdmissionGrant(
+                intent_id=iid,
+                route="UPSTOX___STK",
+                session_generation=writer.current_session_generation(),
+                native_identity=nid,
+            )
+
+        # STOP_LIMIT with unaligned ext trigger_price -> pre-wire reject (wire_hits == 0)
+        r1 = writer.send_single_write(
+            _grant("c-bad-trig", "i1"),
+            "place_order",
+            OrderRequest(
+                symbol="NSE_EQ|INE669E01016",
+                side=OrderSide.BUY,
+                order_type=OrderType.STOP_LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("12.90"),
+                venue_extensions={"trigger_price": "12.905"},
+            ),
+        )
+        assert r1.status == WriteStatus.DEFINITE_REJECT
+        assert wire_hits == 0
+
+        # MARKET with non-zero price -> pre-wire reject
+        r2 = writer.send_single_write(
+            _grant("c-mkt-px", "i2"),
+            "place_order",
+            OrderRequest(
+                symbol="NSE_EQ|INE669E01016",
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("12.90"),
+            ),
+        )
+        assert r2.status == WriteStatus.DEFINITE_REJECT
+        assert wire_hits == 0
+
+        # Disclosed quantity > order quantity -> pre-wire reject
+        r3 = writer.send_single_write(
+            _grant("c-disc", "i3"),
+            "place_order",
+            OrderRequest(
+                symbol="NSE_EQ|INE669E01016",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("12.90"),
+                venue_extensions={"disclosed_quantity": 25},
+            ),
+        )
+        assert r3.status == WriteStatus.DEFINITE_REJECT
+        assert wire_hits == 0
+
+        # Place valid order, then attempt cross-symbol amend -> rejected pre-wire!
+        ok_place = writer.send_single_write(
+            _grant("c-valid", "i4"),
+            "place_order",
+            OrderRequest(
+                symbol="NSE_EQ|INE669E01016",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("12.90"),
+                client_order_id="c-valid",
+            ),
+        )
+        assert ok_place.status == WriteStatus.SENT
+        assert wire_hits == 1
+
+        mismatch_amend = writer.send_single_write(
+            _grant("c-valid", "i5"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NSE_EQ|INE002A01018",
+                order_id="240108010445130",
+                new_price=Decimal("1475.00"),
+            ),
+        )
+        assert mismatch_amend.status == WriteStatus.DEFINITE_REJECT
+        assert mismatch_amend.error_code == "ORDER_SYMBOL_MISMATCH"
+        assert wire_hits == 1
+
+        # 3. Verify `_order_id_by_tag` is bounded and cleaned up on LRU eviction
+        for idx in range(25):
+            oid_i = f"OID-{idx:03d}"
+            coid_i = f"coid-evict-{idx:03d}"
+            snap_i = ok_place.order
+            assert snap_i is not None
+            term_snap = snap_i.__class__(
+                route=snap_i.route,
+                account_id=snap_i.account_id,
+                symbol=snap_i.symbol,
+                order_id=oid_i,
+                client_order_id=coid_i,
+                side=snap_i.side,
+                order_type=snap_i.order_type,
+                status=OrderLifecycleStatus.CANCELED,
+                quantity=snap_i.quantity,
+                filled_quantity=snap_i.filled_quantity,
+                quantity_unit=snap_i.quantity_unit,
+                price=snap_i.price,
+                avg_fill_price=snap_i.avg_fill_price,
+                position_effect=snap_i.position_effect,
+                strategy_id=snap_i.strategy_id,
+                updated_at_utc=snap_i.updated_at_utc,
+                venue_extensions={"exchange": "UPSTOX", "tag": coid_i},
+            )
+            writer._record_tracked_order(
+                oid_str=oid_i,
+                coid_str=coid_i,
+                tag_str=coid_i,
+                snap=term_snap,
+                strategy_id=None,
+            )
+        assert len(writer._order_id_by_tag) <= 16
