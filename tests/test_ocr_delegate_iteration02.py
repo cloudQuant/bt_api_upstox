@@ -985,3 +985,123 @@ def test_ocr07_ws_marginal_fill_price_unsub_proto_depth_greeks_and_dynamic_ident
         feed.generate_access_token_totp()
         assert feed.user_id == "UCC_BOUND_1"
         assert assurance.verify_account_identity("A1", "live") is False
+
+
+def test_ocr08_borrowed_feed_ownership_lazy_bod_spec_fetch_and_placed_by_ucc_filter() -> None:
+    import gzip
+    import json
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    import httpx
+
+    from bt_api_upstox.feeds.stock import UpstoxRequestDataStock
+    from bt_api_upstox.live_route_driver import UpstoxLiveRouteDriver
+    from bt_api_upstox.manifest import build_manifest
+
+    manifest = build_manifest()
+    desc = manifest.routes["UPSTOX___STK"]
+
+    class _CustomNonMockTransport(httpx.BaseTransport):
+        def __init__(self) -> None:
+            self.bod_fetches = 0
+
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/NSE.json.gz"):
+                self.bod_fetches += 1
+                sample = [
+                    {
+                        "segment": "NSE_FO",
+                        "instrument_key": "NSE_FO|99123",
+                        "trading_symbol": "NIFTY26DECFUT",
+                        "lot_size": 75,
+                        "tick_size": 5.0,
+                        "freeze_quantity": 1800,
+                    }
+                ]
+                return httpx.Response(200, content=gzip.compress(json.dumps(sample).encode()))
+            if request.url.path == "/v2/order/retrieve-all":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "success",
+                        "data": [
+                            {
+                                "order_id": "O-MINE",
+                                "instrument_token": "NSE_EQ|INE002A01018",
+                                "placed_by": "UCC_OWNER",
+                                "status": "open",
+                                "quantity": 10,
+                                "filled_quantity": 0,
+                                "price": 1470.0,
+                                "order_type": "LIMIT",
+                                "transaction_type": "BUY",
+                            },
+                            {
+                                "order_id": "O-FOREIGN",
+                                "instrument_token": "NSE_EQ|INE002A01018",
+                                "placed_by": "UCC_OTHER",
+                                "status": "open",
+                                "quantity": 10,
+                                "filled_quantity": 0,
+                                "price": 1470.0,
+                                "order_type": "LIMIT",
+                                "transaction_type": "BUY",
+                            },
+                        ],
+                    },
+                )
+            if request.url.path == "/v2/order/details":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "success",
+                        "data": {
+                            "order_id": "O-FOREIGN",
+                            "instrument_token": "NSE_EQ|INE002A01018",
+                            "placed_by": "UCC_OTHER",
+                            "status": "open",
+                            "quantity": 10,
+                            "filled_quantity": 0,
+                            "price": 1470.0,
+                            "order_type": "LIMIT",
+                            "transaction_type": "BUY",
+                        },
+                    },
+                )
+            raise AssertionError(f"Unexpected path: {request.url}")
+
+    transport = _CustomNonMockTransport()
+    with UpstoxRequestDataStock(
+        environment="live",
+        access_token="eyJ.live.tok",
+        user_id="UCC_OWNER",
+        enable_rate_limit=False,
+        transport=transport,
+    ) as borrowed_feed:
+        drv = UpstoxLiveRouteDriver(
+            manifest=manifest,
+            descriptor=desc,
+            route_config=SimpleNamespace(
+                account_id="UCC_OWNER",
+                environment="live",
+                write_enabled=True,
+                options={"allow_production_write": "true"},
+            ),
+            feed=borrowed_feed,
+        )
+        # 1. Lazy BOD fetch resolves non-mock uncached F&O lot_size=75 without `force_refresh=True`
+        sp = drv.get_instrument_spec("NSE_FO|99123")
+        assert transport.bod_fetches == 1
+        assert sp.lot_size == Decimal("75")
+        assert sp.tick_size == Decimal("0.05")
+
+        # 2. Cross-account `placed_by != user_id` rows filtered out of open orders & get_order
+        open_ords = drv.fetch_open_orders("UCC_OWNER")
+        assert [o.order_id for o in open_ords] == ["O-MINE"]
+        assert drv.get_order("UCC_OWNER", "NSE_EQ|INE002A01018", order_id="O-FOREIGN") is None
+
+        # 3. Closing `drv` MUST NOT disconnect borrowed `borrowed_feed`!
+        drv.close()
+        assert borrowed_feed.is_closed is False
+        assert borrowed_feed.is_connected() is True

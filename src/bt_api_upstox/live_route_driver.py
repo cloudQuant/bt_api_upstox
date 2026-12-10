@@ -198,6 +198,7 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
             else:
                 self._active_backend = "local_paper"
 
+        self._owns_feed = feed is None
         if feed is not None:
             self._feed = feed
         else:
@@ -234,14 +235,15 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
             "true",
             "yes",
         }
-        uses_mock = isinstance(getattr(self._feed, "_sync_transport", None), httpx.MockTransport)
+        uses_mock = self._feed_uses_mock_transport()
         if (
             self._write_enabled
             and self._active_backend == "venue_live"
             and not uses_mock
             and not allow_prod_write
         ):
-            self._feed.disconnect()
+            if self._owns_feed:
+                self._feed.disconnect()
             raise ContractError(
                 "[UPSTOX] Live production writes require options['allow_production_write']='true'"
             )
@@ -300,6 +302,16 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
                 if v and str(v).strip():
                     resolved[str(k)] = str(v).strip()
         return resolved
+
+    def _feed_uses_mock_transport(self) -> bool:
+        return isinstance(
+            getattr(self._feed, "_sync_transport", None), httpx.MockTransport
+        ) or isinstance(getattr(self._feed, "_async_transport", None), httpx.MockTransport)
+
+    def _row_matches_expected_ucc(self, row: Mapping[str, Any]) -> bool:
+        placed_by = str(row.get("placed_by") or "").strip()
+        expected_ucc = (self._feed.user_id or self._options.get("user_id") or "").strip()
+        return not (placed_by and expected_ucc and placed_by != expected_ucc)
 
     def _ensure_open(self) -> None:
         with self._lock:
@@ -617,9 +629,11 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
                     and last_fetched is not None
                     and (now_mono - last_fetched) < self._specs_ttl_sec
                 )
+                known_cached = canon in self._specs
             if not fresh and (
                 force_refresh
-                or isinstance(getattr(self._feed, "_sync_transport", None), httpx.MockTransport)
+                or self._feed_uses_mock_transport()
+                or (not known_cached and self._feed.has_credentials(for_write=False))
             ):
                 if force_refresh:
                     json_text = self._call_remote_read(
@@ -1073,7 +1087,7 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
                 raise SnapshotUnavailableError(self.descriptor.route_key, "open_orders_malformed")
             active: list[OrderSnapshot] = []
             for row in rows:
-                if not isinstance(row, Mapping):
+                if not isinstance(row, Mapping) or not self._row_matches_expected_ucc(row):
                     continue
                 raw_ikey = str(
                     row.get("instrument_key") or row.get("instrument_token") or ""
@@ -1262,7 +1276,7 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
                     self._unwrap_remote_payload(resp, reason="order_detail_unavailable")
                 payload = self._unwrap_remote_payload(resp, reason="order_detail_unavailable")
                 row = extract_upstox_order_row(payload, target_order_id=target_oid)
-                if not row or not row.get("order_id"):
+                if not row or not row.get("order_id") or not self._row_matches_expected_ucc(row):
                     return None
                 coid = coid_clean or self._direct_writer.lookup_client_order_id(
                     target_oid, account_id=account_id
@@ -1295,7 +1309,7 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
                     self._unwrap_remote_payload(resp, reason="order_by_tag_unavailable")
                 payload = self._unwrap_remote_payload(resp, reason="order_by_tag_unavailable")
                 row = extract_upstox_order_row(payload)
-                if not row or not row.get("order_id"):
+                if not row or not row.get("order_id") or not self._row_matches_expected_ucc(row):
                     return None
                 found_oid = str(row["order_id"]).strip()
                 strat = self._direct_writer.lookup_strategy_id(found_oid)
@@ -1347,7 +1361,8 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
             if self._closed:
                 return
             self._closed = True
-        self._feed.disconnect()
+        if self._owns_feed:
+            self._feed.disconnect()
 
     def __enter__(self) -> Self:
         return self
