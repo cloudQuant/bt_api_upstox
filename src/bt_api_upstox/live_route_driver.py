@@ -820,8 +820,27 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
         self._ensure_open()
         balances = self.fetch_balances(account_id)
         inr = balances[0]
-        unrl = to_decimal(inr.venue_extensions.get("unrealized_pnl"), "0")
-        equity = inr.total + unrl
+        if self._active_backend == "local_paper":
+            with self._lock:
+                unrl = Decimal("0")
+                pos_mkt_val = Decimal("0")
+                for p in self._paper_positions.values():
+                    if p.account_id != account_id or p.quantity <= Decimal("0"):
+                        continue
+                    unrl += p.unrealized_pnl or Decimal("0")
+                    ref_px = p.mark_price or p.avg_entry_price or Decimal("0")
+                    spec = self._specs.get(p.symbol)
+                    mult = (
+                        self._paper_unit_multiplier(p.symbol, spec, p.quantity_unit)
+                        if spec is not None
+                        else Decimal("1")
+                    )
+                    signed_q = p.quantity if p.position_side != "SHORT" else -p.quantity
+                    pos_mkt_val += (ref_px * signed_q * mult).quantize(Decimal("0.01"))
+            equity = inr.total + pos_mkt_val
+        else:
+            unrl = to_decimal(inr.venue_extensions.get("unrealized_pnl"), "0")
+            equity = inr.total + unrl
         ext: dict[str, Any] = {
             "exchange": "UPSTOX",
             "environment": self._environment,

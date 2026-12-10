@@ -684,3 +684,183 @@ def test_bhs06_ws_frame_dos_cap_fullfeed_with_ltpc_fx_precision_reconcile_and_de
     stream.mark_reconciled()
     assert stream.is_healthy is True
     stream.stop()
+
+
+def test_bhs07_paper_atomic_amend_lock_symbol_guards_stop_orders_and_mtm_pnl() -> None:
+    from datetime import UTC, datetime
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    from bt_api_base.contracts.models import (
+        AmendOrderRequest,
+        CancelOrderRequest,
+        OrderLifecycleStatus,
+        OrderRequest,
+        OrderSide,
+        OrderType,
+        TickerSnapshot,
+    )
+    from bt_api_base.contracts.write_safety import WriteAdmissionGrant, WriteStatus
+
+    from bt_api_upstox.live_route_driver import create_upstox_live_route_driver
+    from bt_api_upstox.manifest import build_manifest
+
+    manifest = build_manifest()
+    desc = manifest.routes["UPSTOX___STK"]
+    rc = SimpleNamespace(
+        account_id="PAPER-U1",
+        environment="paper",
+        write_enabled=True,
+        options={"initial_equity_inr": "1000.00"},
+    )
+    with create_upstox_live_route_driver(
+        manifest=manifest,
+        descriptor=desc,
+        route_config=rc,
+    ) as driver:
+
+        def _grant(coid: str, iid: str) -> WriteAdmissionGrant:
+            nid = driver.reserve_native_identity(account_id="PAPER-U1", client_order_id=coid)
+            return WriteAdmissionGrant(
+                intent_id=iid,
+                route="UPSTOX___STK",
+                session_generation=driver.current_session_generation(),
+                native_identity=nid,
+            )
+
+        # 1. Place resting BUY LIMIT locking ₹600.00 (free=₹400.00, locked=₹600.00)
+        p1 = driver.send_single_write(
+            _grant("c-buy-1", "i1"),
+            "place_order",
+            OrderRequest(
+                symbol="NSE_EQ|INE669E01016",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("50"),
+                quantity_unit="shares",
+                price=Decimal("12.00"),
+                client_order_id="c-buy-1",
+            ),
+        )
+        assert p1.status == WriteStatus.SENT
+        assert p1.order is not None
+        oid1 = p1.order.order_id
+        b_after_place = driver.fetch_balances("PAPER-U1")[0]
+        assert b_after_place.available == Decimal("400.00")
+        assert b_after_place.locked == Decimal("600.00")
+
+        # 2. Rejected amend (requires ₹2000 > ₹1000 equity) MUST NOT release the original ₹600 lock!
+        bad_amend = driver.send_single_write(
+            _grant("c-buy-1", "i2"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NSE_EQ|INE669E01016",
+                order_id=oid1,
+                new_quantity=Decimal("100"),
+                quantity_unit="shares",
+                new_price=Decimal("20.00"),
+            ),
+        )
+        assert bad_amend.status == WriteStatus.DEFINITE_REJECT
+        assert bad_amend.error_code == "UDAPI1087"
+        b_after_reject = driver.fetch_balances("PAPER-U1")[0]
+        assert b_after_reject.available == Decimal("400.00")
+        assert b_after_reject.locked == Decimal("600.00")
+
+        # 3. Cross-symbol amend & cancel MUST be rejected as ORDER_SYMBOL_MISMATCH!
+        cross_amend = driver.send_single_write(
+            _grant("c-buy-1", "i3"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NSE_EQ|INE002A01018",
+                order_id=oid1,
+                new_price=Decimal("12.10"),
+            ),
+        )
+        assert cross_amend.status == WriteStatus.DEFINITE_REJECT
+        assert cross_amend.error_code == "ORDER_SYMBOL_MISMATCH"
+
+        cross_cancel = driver.send_single_write(
+            _grant("c-buy-1", "i4"),
+            "cancel_order",
+            CancelOrderRequest(
+                symbol="NSE_EQ|INE002A01018",
+                order_id=oid1,
+            ),
+        )
+        assert cross_cancel.status == WriteStatus.DEFINITE_REJECT
+        assert cross_cancel.error_code == "ORDER_SYMBOL_MISMATCH"
+
+        # 4. Seed ticker at ask=12.50, then amend BUY LIMIT up to 12.60 -> crosses & fills @ 12.50!
+        now_t = datetime.now(UTC)
+        driver.seed_ticker(
+            TickerSnapshot(
+                route="UPSTOX___STK",
+                symbol="NSE_EQ|INE669E01016",
+                last_price=Decimal("12.50"),
+                bid_price=Decimal("12.45"),
+                ask_price=Decimal("12.50"),
+                observed_at_utc=now_t,
+            )
+        )
+        cross_fill = driver.send_single_write(
+            _grant("c-buy-1", "i5"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NSE_EQ|INE669E01016",
+                order_id=oid1,
+                new_price=Decimal("12.60"),
+            ),
+        )
+        assert cross_fill.status == WriteStatus.SENT
+        assert cross_fill.order is not None
+        assert cross_fill.order.status == OrderLifecycleStatus.FILLED
+        assert cross_fill.order.avg_fill_price == Decimal("12.50")
+
+        # 5. Seed ticker move to 13.50 -> position mark_price & unrealized_pnl (+₹50.00) updated!
+        driver.seed_ticker(
+            TickerSnapshot(
+                route="UPSTOX___STK",
+                symbol="NSE_EQ|INE669E01016",
+                last_price=Decimal("13.50"),
+                bid_price=Decimal("13.45"),
+                ask_price=Decimal("13.50"),
+                observed_at_utc=now_t,
+            )
+        )
+        pos = driver.fetch_positions("PAPER-U1")
+        assert len(pos) == 1
+        assert pos[0].mark_price == Decimal("13.50")
+        assert pos[0].unrealized_pnl == Decimal("50.00")
+        summary = driver.get_account_summary("PAPER-U1")
+        assert summary.equity == Decimal("1050.00")
+
+        # 6. Place SELL STOP_MARKET protective stop at 13.00 -> triggers when price drops to 12.90!
+        stop_out = driver.send_single_write(
+            _grant("c-stop-1", "i6"),
+            "place_order",
+            OrderRequest(
+                symbol="NSE_EQ|INE669E01016",
+                side=OrderSide.SELL,
+                order_type=OrderType.STOP_MARKET,
+                quantity=Decimal("50"),
+                quantity_unit="shares",
+                stop_price=Decimal("13.00"),
+                client_order_id="c-stop-1",
+            ),
+        )
+        assert stop_out.status == WriteStatus.SENT
+        assert stop_out.order is not None
+        assert stop_out.order.status == OrderLifecycleStatus.OPEN
+
+        driver.seed_ticker(
+            TickerSnapshot(
+                route="UPSTOX___STK",
+                symbol="NSE_EQ|INE669E01016",
+                last_price=Decimal("12.90"),
+                bid_price=Decimal("12.85"),
+                ask_price=Decimal("12.95"),
+                observed_at_utc=now_t,
+            )
+        )
+        assert driver.fetch_positions("PAPER-U1") == ()
