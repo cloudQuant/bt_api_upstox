@@ -7,12 +7,14 @@ Implements:
     (`{"guid": "...", "method": "sub"|"change_mode"|"unsub", "data": {...}}`).
   - Decodes official Upstox `MarketDataFeed.proto` / `MarketDataFeedV3.proto` binary Proto3
     `FeedResponse` packets (`type`, `map<string, Feed> feeds`, `currentTs`, `LTPC`, `FullFeed`,
-    `MarketFullFeed`, `IndexFullFeed`, `MarketLevel.bidAskQuote`) without external `protobuf` deps,
-    emitting coalesceable `TickerSnapshot` and `OrderBookSnapshot` `StreamEventEnvelope`s.
+    `MarketFullFeed`, `IndexFullFeed`, `MarketLevel.bidAskQuote`, `OptionGreeks`, `MarketOHLC`)
+    with bounded nesting depth and without external `protobuf` deps, emitting coalesceable
+    `TickerSnapshot` and `OrderBookSnapshot` `StreamEventEnvelope`s.
   - Ingests official Upstox Portfolio Stream Feed JSON messages (`update_type` in
-    `{"order", "position", "holding", "gtt_order"}`), emitting non-coalesceable `OrderSnapshot`,
-    `FillSnapshot`, and `PositionSnapshot` `StreamEventEnvelope`s.
-- `UpstoxAccountSessionAdapter` (`AccountSessionPort` — verified via `GET /user/profile`)
+    `{"order", "position", "holding", "gtt_order"}`), computing exact marginal fill prices across
+    multi-step partial fills and emitting non-coalesceable `OrderSnapshot`, `FillSnapshot`, and
+    `PositionSnapshot` `StreamEventEnvelope`s.
+- `UpstoxAccountSessionAdapter` (`AccountSessionPort` — thread-safe generation & `/user/profile`)
 - `UpstoxMarketSessionAdapter` (`MarketSessionProviderPort` — verifies daily or Analytics token)
 - `UpstoxExecutionIdentityAssuranceAdapter` (`ExecutionIdentityAssurancePort` — verifies remote
   `user_id` UCC and `broker == "UPSTOX"` from `GET /user/profile` + environment match)
@@ -63,6 +65,7 @@ from bt_api_upstox.normalization import parse_upstox_timestamp_utc, to_decimal
 from bt_api_upstox.symbol_codec import UpstoxSymbolCodec
 
 __all__ = [
+    "UPSTOX_MAX_PROTO_DEPTH",
     "UPSTOX_MAX_WS_FRAME_BYTES",
     "UpstoxAccountSessionAdapter",
     "UpstoxExecutionIdentityAssuranceAdapter",
@@ -82,14 +85,30 @@ __all__ = [
 ]
 
 UPSTOX_MAX_WS_FRAME_BYTES = 4 * 1024 * 1024
+UPSTOX_MAX_PROTO_DEPTH = 16
 _MAX_TRACKED_WS_ORDERS = 10_000
 _WS_MODES: frozenset[str] = frozenset({"ltpc", "full", "option_greeks", "full_d30"})
 _WS_METHODS: frozenset[str] = frozenset({"sub", "change_mode", "unsub"})
+_PORTFOLIO_TOPICS: frozenset[str] = frozenset(
+    {"order", "orders", "position", "positions", "holding", "gtt_order"}
+)
 _FEED_RESPONSE_TYPES: dict[int, str] = {
     0: "initial_feed",
     1: "live_feed",
     2: "market_info",
 }
+
+
+def _trim_decimal(val: Decimal) -> Decimal:
+    text = format(val, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return Decimal(text or "0")
+
+
+def _check_proto_depth(depth: int) -> None:
+    if depth > UPSTOX_MAX_PROTO_DEPTH:
+        raise ValueError(f"Protobuf nesting depth ({depth}) exceeds {UPSTOX_MAX_PROTO_DEPTH}")
 
 
 # ----------------------------------------------------------------------
@@ -111,7 +130,8 @@ def _read_varint(buf: bytes | memoryview, pos: int) -> tuple[int, int]:
     raise ValueError("Truncated Protobuf varint")
 
 
-def _iter_proto_fields(buf: bytes | memoryview) -> list[tuple[int, int, Any]]:
+def _iter_proto_fields(buf: bytes | memoryview, *, depth: int = 0) -> list[tuple[int, int, Any]]:
+    _check_proto_depth(depth)
     fields: list[tuple[int, int, Any]] = []
     pos = 0
     length = len(buf)
@@ -124,7 +144,6 @@ def _iter_proto_fields(buf: bytes | memoryview) -> list[tuple[int, int, Any]]:
             raise ValueError(f"Invalid Protobuf field number {field_num}")
         if wire_type == 0:  # varint
             val, pos = _read_varint(mv, pos)
-            # Sign-extend uint64 to signed int64 if high bit set
             if val >= (1 << 63):
                 val -= 1 << 64
             fields.append((field_num, wire_type, val))
@@ -162,9 +181,9 @@ def _as_double(wire_type: int, val: Any) -> float:
     return 0.0
 
 
-def _decode_ltpc_proto(chunk: bytes) -> dict[str, Any]:
+def _decode_ltpc_proto(chunk: bytes, *, depth: int) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    for fnum, wtype, val in _iter_proto_fields(chunk):
+    for fnum, wtype, val in _iter_proto_fields(chunk, depth=depth):
         if fnum == 1:
             out["ltp"] = _as_double(wtype, val)
         elif fnum == 2 and wtype == 0:
@@ -176,9 +195,9 @@ def _decode_ltpc_proto(chunk: bytes) -> dict[str, Any]:
     return out
 
 
-def _decode_quote_proto(chunk: bytes) -> dict[str, Any]:
+def _decode_quote_proto(chunk: bytes, *, depth: int) -> dict[str, Any]:
     out: dict[str, Any] = {"bidQ": 0, "bidP": 0.0, "askQ": 0, "askP": 0.0}
-    for fnum, wtype, val in _iter_proto_fields(chunk):
+    for fnum, wtype, val in _iter_proto_fields(chunk, depth=depth):
         if fnum == 1 and wtype == 0:
             out["bidQ"] = int(val)
         elif fnum == 2:
@@ -190,62 +209,153 @@ def _decode_quote_proto(chunk: bytes) -> dict[str, Any]:
     return out
 
 
-def _decode_market_level_proto(chunk: bytes) -> list[dict[str, Any]]:
-    quotes: list[dict[str, Any]] = []
-    for fnum, wtype, val in _iter_proto_fields(chunk):
+def _decode_option_greeks_proto(chunk: bytes, *, depth: int) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for fnum, wtype, val in _iter_proto_fields(chunk, depth=depth):
+        if fnum == 1:
+            out["delta"] = _as_double(wtype, val)
+        elif fnum == 2:
+            out["theta"] = _as_double(wtype, val)
+        elif fnum == 3:
+            out["gamma"] = _as_double(wtype, val)
+        elif fnum == 4:
+            out["vega"] = _as_double(wtype, val)
+        elif fnum == 5:
+            out["iv"] = _as_double(wtype, val)
+    return out
+
+
+def _decode_ohlc_item_proto(chunk: bytes, *, depth: int) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for fnum, wtype, val in _iter_proto_fields(chunk, depth=depth):
         if fnum == 1 and wtype == 2:
-            quotes.append(_decode_quote_proto(val))
+            out["interval"] = val.decode("utf-8", errors="replace")
+        elif fnum == 2:
+            out["open"] = _as_double(wtype, val)
+        elif fnum == 3:
+            out["high"] = _as_double(wtype, val)
+        elif fnum == 4:
+            out["low"] = _as_double(wtype, val)
+        elif fnum == 5:
+            out["close"] = _as_double(wtype, val)
+        elif fnum == 6 and wtype == 0:
+            out["vol"] = int(val)
+        elif fnum == 7 and wtype == 0:
+            out["ts"] = int(val)
+    return out
+
+
+def _decode_market_ohlc_proto(chunk: bytes, *, depth: int) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for fnum, wtype, val in _iter_proto_fields(chunk, depth=depth):
+        if fnum == 1 and wtype == 2:
+            items.append(_decode_ohlc_item_proto(val, depth=depth + 1))
+    return items
+
+
+def _decode_market_level_proto(chunk: bytes, *, depth: int) -> list[dict[str, Any]]:
+    quotes: list[dict[str, Any]] = []
+    for fnum, wtype, val in _iter_proto_fields(chunk, depth=depth):
+        if fnum == 1 and wtype == 2:
+            quotes.append(_decode_quote_proto(val, depth=depth + 1))
     return quotes
 
 
-def _decode_market_ff_proto(chunk: bytes) -> dict[str, Any]:
+def _decode_market_ff_proto(chunk: bytes, *, depth: int) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    for fnum, wtype, val in _iter_proto_fields(chunk):
+    for fnum, wtype, val in _iter_proto_fields(chunk, depth=depth):
         if fnum == 1 and wtype == 2:
-            out["ltpc"] = _decode_ltpc_proto(val)
+            out["ltpc"] = _decode_ltpc_proto(val, depth=depth + 1)
         elif fnum == 2 and wtype == 2:
-            out["marketLevel"] = {"bidAskQuote": _decode_market_level_proto(val)}
-    return out
-
-
-def _decode_index_ff_proto(chunk: bytes) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for fnum, wtype, val in _iter_proto_fields(chunk):
-        if fnum == 1 and wtype == 2:
-            out["ltpc"] = _decode_ltpc_proto(val)
-    return out
-
-
-def _decode_full_feed_proto(chunk: bytes) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for fnum, wtype, val in _iter_proto_fields(chunk):
-        if fnum == 1 and wtype == 2:
-            out["marketFF"] = _decode_market_ff_proto(val)
-        elif fnum == 2 and wtype == 2:
-            out["indexFF"] = _decode_index_ff_proto(val)
-    return out
-
-
-def _decode_first_level_greeks_proto(chunk: bytes) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for fnum, wtype, val in _iter_proto_fields(chunk):
-        if fnum == 1 and wtype == 2:
-            out["ltpc"] = _decode_ltpc_proto(val)
-        elif fnum == 2 and wtype == 2:
-            out["firstDepth"] = _decode_quote_proto(val)
-    return out
-
-
-def _decode_feed_proto(chunk: bytes) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for fnum, wtype, val in _iter_proto_fields(chunk):
-        if fnum == 1 and wtype == 2:
-            out["ltpc"] = _decode_ltpc_proto(val)
-        elif fnum == 2 and wtype == 2:
-            out["fullFeed"] = _decode_full_feed_proto(val)
+            out["marketLevel"] = {"bidAskQuote": _decode_market_level_proto(val, depth=depth + 1)}
         elif fnum == 3 and wtype == 2:
-            out["firstLevelWithGreeks"] = _decode_first_level_greeks_proto(val)
+            out["optionGreeks"] = _decode_option_greeks_proto(val, depth=depth + 1)
+        elif fnum == 4 and wtype == 2:
+            out["marketOHLC"] = {"ohlc": _decode_market_ohlc_proto(val, depth=depth + 1)}
+        elif fnum == 5:
+            out["atp"] = _as_double(wtype, val)
+        elif fnum == 6 and wtype == 0:
+            out["vtt"] = int(val)
+        elif fnum == 7:
+            out["oi"] = _as_double(wtype, val)
+        elif fnum == 8:
+            out["iv"] = _as_double(wtype, val)
     return out
+
+
+def _decode_index_ff_proto(chunk: bytes, *, depth: int) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for fnum, wtype, val in _iter_proto_fields(chunk, depth=depth):
+        if fnum == 1 and wtype == 2:
+            out["ltpc"] = _decode_ltpc_proto(val, depth=depth + 1)
+        elif fnum == 2 and wtype == 2:
+            out["marketOHLC"] = {"ohlc": _decode_market_ohlc_proto(val, depth=depth + 1)}
+    return out
+
+
+def _decode_full_feed_proto(chunk: bytes, *, depth: int) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for fnum, wtype, val in _iter_proto_fields(chunk, depth=depth):
+        if fnum == 1 and wtype == 2:
+            out["marketFF"] = _decode_market_ff_proto(val, depth=depth + 1)
+        elif fnum == 2 and wtype == 2:
+            out["indexFF"] = _decode_index_ff_proto(val, depth=depth + 1)
+    return out
+
+
+def _decode_first_level_greeks_proto(chunk: bytes, *, depth: int) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for fnum, wtype, val in _iter_proto_fields(chunk, depth=depth):
+        if fnum == 1 and wtype == 2:
+            out["ltpc"] = _decode_ltpc_proto(val, depth=depth + 1)
+        elif fnum == 2 and wtype == 2:
+            out["firstDepth"] = _decode_quote_proto(val, depth=depth + 1)
+        elif fnum == 3 and wtype == 2:
+            out["optionGreeks"] = _decode_option_greeks_proto(val, depth=depth + 1)
+        elif fnum == 4 and wtype == 0:
+            out["vtt"] = int(val)
+        elif fnum == 5:
+            out["oi"] = _as_double(wtype, val)
+        elif fnum == 6:
+            out["iv"] = _as_double(wtype, val)
+    return out
+
+
+def _decode_feed_proto(chunk: bytes, *, depth: int) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for fnum, wtype, val in _iter_proto_fields(chunk, depth=depth):
+        if fnum == 1 and wtype == 2:
+            out["ltpc"] = _decode_ltpc_proto(val, depth=depth + 1)
+        elif fnum == 2 and wtype == 2:
+            out["fullFeed"] = _decode_full_feed_proto(val, depth=depth + 1)
+        elif fnum == 3 and wtype == 2:
+            out["firstLevelWithGreeks"] = _decode_first_level_greeks_proto(val, depth=depth + 1)
+        elif fnum == 4 and wtype == 0:
+            out["requestMode"] = int(val)
+        # Enforce max nesting depth even on unknown length-delimited extension fields
+        elif wtype == 2:
+            _check_proto_depth(depth + 1)
+    return out
+
+
+def _verify_nested_proto_depth(chunk: bytes, *, depth: int) -> None:
+    """Recursively validate deeply nested unknown length-delimited Protobuf payloads."""
+    _check_proto_depth(depth)
+    for _fnum, wtype, val in _iter_proto_fields(chunk, depth=depth):
+        if wtype == 2 and isinstance(val, bytes) and val:
+            with contextlib.suppress(UnicodeDecodeError):
+                # Plain UTF-8 text leaf does not recurse unless it parses cleanly as submessage
+                if all(32 <= b < 127 for b in val):
+                    continue
+            try:
+                sub_fields = _iter_proto_fields(val, depth=depth + 1)
+            except ValueError as exc:
+                if "nesting depth" in str(exc):
+                    raise
+                continue
+            for _sf, sw, sv in sub_fields:
+                if sw == 2 and isinstance(sv, bytes) and sv:
+                    _verify_nested_proto_depth(sv, depth=depth + 2)
 
 
 def decode_upstox_protobuf_feed_response(packet: bytes) -> dict[str, Any]:
@@ -258,21 +368,24 @@ def decode_upstox_protobuf_feed_response(packet: bytes) -> dict[str, Any]:
     current_ts = 0
     feeds: dict[str, dict[str, Any]] = {}
     try:
-        for fnum, wtype, val in _iter_proto_fields(packet):
+        for fnum, wtype, val in _iter_proto_fields(packet, depth=0):
             if fnum == 1 and wtype == 0:
                 resp_type = _FEED_RESPONSE_TYPES.get(int(val), "live_feed")
             elif fnum == 2 and wtype == 2:
                 entry_key = ""
                 entry_feed: dict[str, Any] = {}
-                for ef_num, ef_wtype, ef_val in _iter_proto_fields(val):
+                for ef_num, ef_wtype, ef_val in _iter_proto_fields(val, depth=1):
                     if ef_num == 1 and ef_wtype == 2:
                         entry_key = ef_val.decode("utf-8", errors="replace")
                     elif ef_num == 2 and ef_wtype == 2:
-                        entry_feed = _decode_feed_proto(ef_val)
+                        _verify_nested_proto_depth(ef_val, depth=2)
+                        entry_feed = _decode_feed_proto(ef_val, depth=2)
                 if entry_key:
                     feeds[entry_key] = entry_feed
             elif fnum == 3 and wtype == 0:
                 current_ts = int(val)
+            elif wtype == 2 and isinstance(val, bytes):
+                _verify_nested_proto_depth(val, depth=1)
     except (ValueError, struct.error) as exc:
         raise MalformedPayloadError(
             f"[UPSTOX] Malformed Market Data Feed Proto3 packet: {exc}"
@@ -314,6 +427,27 @@ def _enc_bytes(field_num: int, payload: bytes) -> bytes:
     return _enc_tag(field_num, 2) + _enc_varint(len(payload)) + payload
 
 
+def _encode_ltpc_bytes(lt: Mapping[str, Any]) -> bytes:
+    lt_buf = bytearray()
+    if lt.get("ltp") is not None:
+        lt_buf.extend(_enc_double(1, float(lt["ltp"])))
+    if lt.get("ltt") is not None:
+        lt_buf.extend(_enc_int64(2, int(lt["ltt"])))
+    if lt.get("ltq") is not None:
+        lt_buf.extend(_enc_int64(3, int(lt["ltq"])))
+    if lt.get("cp") is not None:
+        lt_buf.extend(_enc_double(4, float(lt["cp"])))
+    return bytes(lt_buf)
+
+
+def _encode_greeks_bytes(gk: Mapping[str, Any]) -> bytes:
+    gk_buf = bytearray()
+    for idx, name in ((1, "delta"), (2, "theta"), (3, "gamma"), (4, "vega"), (5, "iv")):
+        if gk.get(name) is not None:
+            gk_buf.extend(_enc_double(idx, float(gk[name])))
+    return bytes(gk_buf)
+
+
 def encode_upstox_protobuf_feed_response(
     feeds: Mapping[str, Mapping[str, Any]],
     *,
@@ -327,17 +461,7 @@ def encode_upstox_protobuf_feed_response(
     for ikey, feed_obj in feeds.items():
         feed_buf = bytearray()
         if isinstance(feed_obj.get("ltpc"), Mapping):
-            lt = feed_obj["ltpc"]
-            lt_buf = bytearray()
-            if lt.get("ltp") is not None:
-                lt_buf.extend(_enc_double(1, float(lt["ltp"])))
-            if lt.get("ltt") is not None:
-                lt_buf.extend(_enc_int64(2, int(lt["ltt"])))
-            if lt.get("ltq") is not None:
-                lt_buf.extend(_enc_int64(3, int(lt["ltq"])))
-            if lt.get("cp") is not None:
-                lt_buf.extend(_enc_double(4, float(lt["cp"])))
-            feed_buf.extend(_enc_bytes(1, bytes(lt_buf)))
+            feed_buf.extend(_enc_bytes(1, _encode_ltpc_bytes(feed_obj["ltpc"])))
         if isinstance(feed_obj.get("fullFeed"), Mapping):
             ff = feed_obj["fullFeed"]
             ff_buf = bytearray()
@@ -345,17 +469,7 @@ def encode_upstox_protobuf_feed_response(
                 mff = ff["marketFF"]
                 mff_buf = bytearray()
                 if isinstance(mff.get("ltpc"), Mapping):
-                    lt = mff["ltpc"]
-                    lt_buf = bytearray()
-                    if lt.get("ltp") is not None:
-                        lt_buf.extend(_enc_double(1, float(lt["ltp"])))
-                    if lt.get("ltt") is not None:
-                        lt_buf.extend(_enc_int64(2, int(lt["ltt"])))
-                    if lt.get("ltq") is not None:
-                        lt_buf.extend(_enc_int64(3, int(lt["ltq"])))
-                    if lt.get("cp") is not None:
-                        lt_buf.extend(_enc_double(4, float(lt["cp"])))
-                    mff_buf.extend(_enc_bytes(1, bytes(lt_buf)))
+                    mff_buf.extend(_enc_bytes(1, _encode_ltpc_bytes(mff["ltpc"])))
                 if isinstance(mff.get("marketLevel"), Mapping):
                     ml_quotes = mff["marketLevel"].get("bidAskQuote") or []
                     ml_buf = bytearray()
@@ -372,8 +486,30 @@ def encode_upstox_protobuf_feed_response(
                                 q_buf.extend(_enc_double(4, float(q["askP"])))
                             ml_buf.extend(_enc_bytes(1, bytes(q_buf)))
                     mff_buf.extend(_enc_bytes(2, bytes(ml_buf)))
+                if isinstance(mff.get("optionGreeks"), Mapping):
+                    mff_buf.extend(_enc_bytes(3, _encode_greeks_bytes(mff["optionGreeks"])))
                 ff_buf.extend(_enc_bytes(1, bytes(mff_buf)))
             feed_buf.extend(_enc_bytes(2, bytes(ff_buf)))
+        if isinstance(feed_obj.get("firstLevelWithGreeks"), Mapping):
+            flg = feed_obj["firstLevelWithGreeks"]
+            flg_buf = bytearray()
+            if isinstance(flg.get("ltpc"), Mapping):
+                flg_buf.extend(_enc_bytes(1, _encode_ltpc_bytes(flg["ltpc"])))
+            if isinstance(flg.get("firstDepth"), Mapping):
+                fd = flg["firstDepth"]
+                fd_buf = bytearray()
+                if fd.get("bidQ"):
+                    fd_buf.extend(_enc_int64(1, int(fd["bidQ"])))
+                if fd.get("bidP"):
+                    fd_buf.extend(_enc_double(2, float(fd["bidP"])))
+                if fd.get("askQ"):
+                    fd_buf.extend(_enc_int64(3, int(fd["askQ"])))
+                if fd.get("askP"):
+                    fd_buf.extend(_enc_double(4, float(fd["askP"])))
+                flg_buf.extend(_enc_bytes(2, bytes(fd_buf)))
+            if isinstance(flg.get("optionGreeks"), Mapping):
+                flg_buf.extend(_enc_bytes(3, _encode_greeks_bytes(flg["optionGreeks"])))
+            feed_buf.extend(_enc_bytes(3, bytes(flg_buf)))
 
         entry_buf = bytearray()
         entry_buf.extend(_enc_bytes(1, str(ikey).encode("utf-8")))
@@ -437,7 +573,7 @@ def _f64_to_decimal(val: Any) -> Decimal | None:
         return None
     if not math.isfinite(f) or f <= 0.0:
         return None
-    return Decimal(f"{f:.8f}").normalize()
+    return _trim_decimal(Decimal(f"{f:.8f}"))
 
 
 class UpstoxStreamAdapter(MarketStreamPort):
@@ -462,7 +598,7 @@ class UpstoxStreamAdapter(MarketStreamPort):
         self._recovery_required = False
         self._seq = 0
         self._subscribed: set[str] = set()
-        self._last_filled_by_order: OrderedDict[str, Decimal] = OrderedDict()
+        self._last_filled_by_order: OrderedDict[str, tuple[Decimal, Decimal]] = OrderedDict()
         self._events: deque[StreamEventEnvelope] = deque(maxlen=self._capacity)
 
     @property
@@ -474,6 +610,19 @@ class UpstoxStreamAdapter(MarketStreamPort):
     def is_healthy(self) -> bool:
         with self._lock:
             return self._started and not self._recovery_required
+
+    @property
+    def subscribed_topics(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(sorted(self._subscribed))
+
+    def set_session_generation(self, generation: int) -> None:
+        if isinstance(generation, bool) or not isinstance(generation, int) or generation < 1:
+            raise ContractError(
+                f"[{self._route}] session_generation must be an int >= 1, got {generation!r}"
+            )
+        with self._lock:
+            self._session_generation = generation
 
     def start(self) -> None:
         with self._lock:
@@ -497,41 +646,50 @@ class UpstoxStreamAdapter(MarketStreamPort):
         with self._lock:
             self._recovery_required = False
 
+    def _normalize_topic(self, raw: str) -> str:
+        norm = str(raw or "").strip()
+        lower = norm.lower()
+        if lower in _PORTFOLIO_TOPICS:
+            return lower
+        if ":" in norm and "|" in norm:
+            mode_part, sym_part = norm.split(":", 1)
+            m_low = mode_part.strip().lower()
+            if m_low not in _WS_MODES:
+                raise CapabilityNotSupportedError(
+                    f"[{self._route}] Unsupported Upstox WS mode {mode_part!r}"
+                )
+            canon = self._codec.to_canonical_symbol(sym_part)
+            return f"{m_low}:{canon}"
+        if "|" in norm:
+            canon = self._codec.to_canonical_symbol(norm)
+            return f"full:{canon}"
+        raise CapabilityNotSupportedError(
+            f"[{self._route}] Unsupported Upstox stream topic: {raw!r}"
+        )
+
     def subscribe(self, topics: Sequence[str], *, ack_timeout_sec: float = 5.0) -> tuple[str, ...]:
         del ack_timeout_sec
         accepted: list[str] = []
         with self._lock:
             for raw in topics:
-                norm = str(raw or "").strip()
-                if not norm:
+                if not str(raw or "").strip():
                     continue
-                lower = norm.lower()
-                if lower in {"order", "orders", "position", "positions", "holding", "gtt_order"}:
-                    self._subscribed.add(lower)
-                    accepted.append(lower)
-                    continue
-                if ":" in norm and "|" in norm:
-                    mode_part, sym_part = norm.split(":", 1)
-                    m_low = mode_part.strip().lower()
-                    if m_low not in _WS_MODES:
-                        raise CapabilityNotSupportedError(
-                            f"[{self._route}] Unsupported Upstox WS mode {mode_part!r}"
-                        )
-                    canon = self._codec.to_canonical_symbol(sym_part)
-                    topic_key = f"{m_low}:{canon}"
-                    self._subscribed.add(topic_key)
-                    accepted.append(topic_key)
-                    continue
-                if "|" in norm:
-                    canon = self._codec.to_canonical_symbol(norm)
-                    topic_key = f"full:{canon}"
-                    self._subscribed.add(topic_key)
-                    accepted.append(topic_key)
-                    continue
-                raise CapabilityNotSupportedError(
-                    f"[{self._route}] Unsupported Upstox stream topic: {raw!r}"
-                )
+                topic_key = self._normalize_topic(str(raw))
+                self._subscribed.add(topic_key)
+                accepted.append(topic_key)
         return tuple(accepted)
+
+    def unsubscribe(self, topics: Sequence[str]) -> tuple[str, ...]:
+        removed: list[str] = []
+        with self._lock:
+            for raw in topics:
+                if not str(raw or "").strip():
+                    continue
+                topic_key = self._normalize_topic(str(raw))
+                if topic_key in self._subscribed:
+                    self._subscribed.remove(topic_key)
+                    removed.append(topic_key)
+        return tuple(removed)
 
     def _append_envelope_locked(
         self,
@@ -663,14 +821,35 @@ class UpstoxStreamAdapter(MarketStreamPort):
             )
             emitted.append(ord_env)
 
-            prev_filled = self._last_filled_by_order.get(oid, Decimal("0"))
+            prev_filled, prev_cum_avg = self._last_filled_by_order.get(
+                oid, (Decimal("0"), Decimal("0"))
+            )
             delta_qty = ord_snap.filled_quantity - prev_filled
             if ord_snap.filled_quantity > prev_filled:
-                self._last_filled_by_order[oid] = ord_snap.filled_quantity
+                cum_avg_px = ord_snap.avg_fill_price or ord_snap.price or Decimal("0")
+                if (
+                    prev_filled > Decimal("0")
+                    and prev_cum_avg > Decimal("0")
+                    and cum_avg_px > Decimal("0")
+                ):
+                    marginal_notional = (ord_snap.filled_quantity * cum_avg_px) - (
+                        prev_filled * prev_cum_avg
+                    )
+                    cand_px = _trim_decimal(
+                        (marginal_notional / delta_qty).quantize(Decimal("0.0001"))
+                    )
+                    fill_px = cand_px if cand_px > Decimal("0") else cum_avg_px
+                else:
+                    fill_px = cum_avg_px
+
+                self._last_filled_by_order[oid] = (
+                    ord_snap.filled_quantity,
+                    cum_avg_px if cum_avg_px > Decimal("0") else prev_cum_avg,
+                )
                 self._last_filled_by_order.move_to_end(oid)
                 while len(self._last_filled_by_order) > _MAX_TRACKED_WS_ORDERS:
                     self._last_filled_by_order.popitem(last=False)
-                fill_px = ord_snap.avg_fill_price or ord_snap.price or Decimal("0")
+
                 if fill_px > Decimal("0") and delta_qty > Decimal("0"):
                     fid = f"{oid}:{ord_snap.filled_quantity}"
                     fill_snap = FillSnapshot(
@@ -836,29 +1015,38 @@ class UpstoxStreamAdapter(MarketStreamPort):
 
 
 class UpstoxAccountSessionAdapter(AccountSessionPort):
-    """Authenticated account session port verified via official `GET /v2/user/profile`."""
+    """Thread-safe authenticated account session port verified via `GET /v2/user/profile`."""
 
     def __init__(self, feed: UpstoxRequestDataStock) -> None:
         self._feed = feed
+        self._lock = threading.RLock()
         self._generation = 1
         self._verified_ok = False
 
     def bump_generation(self) -> int:
-        self._generation += 1
-        self._verified_ok = False
-        return self._generation
+        with self._lock:
+            self._generation += 1
+            self._verified_ok = False
+            return self._generation
 
     def session_generation(self) -> int:
-        return self._generation
+        with self._lock:
+            return self._generation
 
     def verify_once(self) -> bool:
+        with self._lock:
+            gen_before = self._generation
         if self._feed.is_closed or not self._feed.has_credentials():
-            self._verified_ok = False
+            with self._lock:
+                if self._generation == gen_before:
+                    self._verified_ok = False
             return False
         try:
             raw = self._feed.get_profile().get_input_data()
             if not isinstance(raw, Mapping) or is_upstox_payload_error(raw):
-                self._verified_ok = False
+                with self._lock:
+                    if self._generation == gen_before:
+                        self._verified_ok = False
                 return False
             inner = raw.get("data") if isinstance(raw.get("data"), Mapping) else raw
             ok = (
@@ -866,16 +1054,22 @@ class UpstoxAccountSessionAdapter(AccountSessionPort):
                 and bool(str(inner.get("user_id") or "").strip())
                 and inner.get("is_active") is not False
             )
-            self._verified_ok = ok
-            return ok
+            with self._lock:
+                if self._generation == gen_before:
+                    self._verified_ok = ok
+                    return ok
+                return False
         except Exception:
-            self._verified_ok = False
+            with self._lock:
+                if self._generation == gen_before:
+                    self._verified_ok = False
             return False
 
     def is_ready(self) -> bool:
         if self._feed.is_closed or not self._feed.has_credentials():
             return False
-        return self._verified_ok
+        with self._lock:
+            return self._verified_ok
 
 
 class UpstoxMarketSessionAdapter(MarketSessionProviderPort):
@@ -921,10 +1115,8 @@ class UpstoxExecutionIdentityAssuranceAdapter(ExecutionIdentityAssurancePort):
     ) -> None:
         self._feed = feed
         self._account_id = account_id
-        self._expected_user_id = (
-            expected_user_id.strip()
-            if expected_user_id and expected_user_id.strip()
-            else (feed.user_id or None)
+        self._explicit_expected_user_id = (
+            expected_user_id.strip() if expected_user_id and expected_user_id.strip() else None
         )
 
     def verify_account_identity(self, expected_account_id: str, expected_environment: str) -> bool:
@@ -950,7 +1142,8 @@ class UpstoxExecutionIdentityAssuranceAdapter(ExecutionIdentityAssurancePort):
             broker = str(inner.get("broker") or "UPSTOX").strip().upper()
             if not remote_uid or broker != "UPSTOX":
                 return False
-            return self._expected_user_id is None or remote_uid == self._expected_user_id
+            expected_uid = self._explicit_expected_user_id or (self._feed.user_id or None)
+            return expected_uid is None or remote_uid == expected_uid
         except Exception:
             return False
 

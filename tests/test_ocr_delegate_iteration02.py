@@ -856,3 +856,132 @@ def test_ocr06_container_freeze_orderbook_list_getters_reverse_history_and_bar_i
             symbol_name="NSE_EQ|INE669E01016",
             has_been_json_encoded=True,
         ).init_data()
+
+
+def test_ocr07_ws_marginal_fill_price_unsub_proto_depth_greeks_and_dynamic_identity() -> None:
+    from decimal import Decimal
+
+    import httpx
+    from bt_api_base.contracts.errors import MalformedPayloadError
+    from bt_api_base.contracts.models import FillSnapshot
+
+    from bt_api_upstox.feeds.stock import UpstoxRequestDataStock
+    from bt_api_upstox.typed_ports import (
+        UPSTOX_MAX_PROTO_DEPTH,
+        UpstoxExecutionIdentityAssuranceAdapter,
+        UpstoxStreamAdapter,
+        _enc_bytes,
+        decode_upstox_protobuf_feed_response,
+        encode_upstox_protobuf_feed_response,
+    )
+
+    # 1. Exact marginal fill price across multi-step partial fills (40@100 -> 100@103 => 60@105)
+    stream = UpstoxStreamAdapter(account_id="U1")
+    stream.start()
+    sub_added = stream.subscribe(["order", "ltpc:NSE_EQ|INE002A01018"])
+    assert sub_added == ("order", "ltpc:NSE_EQ|INE002A01018")
+    assert stream.unsubscribe(["ltpc:NSE_EQ|INE002A01018"]) == ("ltpc:NSE_EQ|INE002A01018",)
+    assert stream.subscribed_topics == ("order",)
+    stream.set_session_generation(3)
+
+    ev1 = stream.ingest_portfolio_stream_json(
+        {
+            "update_type": "order",
+            "order_id": "O-PART-1",
+            "instrument_token": "NSE_EQ|INE002A01018",
+            "transaction_type": "BUY",
+            "order_type": "LIMIT",
+            "status": "open",
+            "quantity": 100,
+            "filled_quantity": 40,
+            "average_price": 100.0,
+            "price": 106.0,
+        }
+    )
+    fills1 = [e.payload for e in ev1 if isinstance(e.payload, FillSnapshot)]
+    assert len(fills1) == 1
+    assert fills1[0].quantity == Decimal("40")
+    assert fills1[0].price == Decimal("100")
+    assert ev1[0].session_generation == 3
+
+    ev2 = stream.ingest_portfolio_stream_json(
+        {
+            "update_type": "order",
+            "order_id": "O-PART-1",
+            "instrument_token": "NSE_EQ|INE002A01018",
+            "transaction_type": "BUY",
+            "order_type": "LIMIT",
+            "status": "complete",
+            "quantity": 100,
+            "filled_quantity": 100,
+            "average_price": 103.0,
+            "price": 106.0,
+        }
+    )
+    fills2 = [e.payload for e in ev2 if isinstance(e.payload, FillSnapshot)]
+    assert len(fills2) == 1
+    assert fills2[0].quantity == Decimal("60")
+    assert fills2[0].price == Decimal("105")
+
+    # 2. Proto3 optionGreeks roundtrip AND max nesting depth protection
+    pkt = encode_upstox_protobuf_feed_response(
+        {
+            "NSE_FO|43919": {
+                "firstLevelWithGreeks": {
+                    "ltpc": {"ltp": 245.5, "ltt": 1763006401000, "ltq": 25},
+                    "firstDepth": {"bidQ": 50, "bidP": 245.0, "askQ": 50, "askP": 246.0},
+                    "optionGreeks": {
+                        "delta": 0.52,
+                        "theta": -12.4,
+                        "gamma": 0.0012,
+                        "vega": 18.5,
+                        "iv": 14.2,
+                    },
+                }
+            }
+        },
+        current_ts=1763006401000,
+    )
+    decoded = decode_upstox_protobuf_feed_response(pkt)
+    greeks = decoded["feeds"]["NSE_FO|43919"]["firstLevelWithGreeks"]["optionGreeks"]
+    assert greeks["delta"] == pytest.approx(0.52)
+    assert greeks["iv"] == pytest.approx(14.2)
+
+    deep_pkt = b"\x08\x01"
+    for _ in range(UPSTOX_MAX_PROTO_DEPTH + 4):
+        deep_pkt = _enc_bytes(9, deep_pkt)
+    with pytest.raises(MalformedPayloadError, match="nesting depth"):
+        decode_upstox_protobuf_feed_response(deep_pkt)
+
+    # 3. Dynamic `feed.user_id` checked after OAuth/TOTP login in identity assurance adapter
+    def _id_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v2/totp-login/authorization/token":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": {"access_token": "eyJ.totp.tok", "user_id": "UCC_BOUND_1"},
+                },
+            )
+        if request.url.path == "/v2/user/profile":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": {"user_id": "UCC_WRONG_2", "broker": "UPSTOX", "is_active": True},
+                },
+            )
+        raise AssertionError(f"Unexpected path: {request.url}")
+
+    with UpstoxRequestDataStock(
+        environment="live",
+        api_key="k1",
+        api_secret="s1",
+        pin="1234",
+        totp="654321",
+        transport=httpx.MockTransport(_id_handler),
+    ) as feed:
+        assurance = UpstoxExecutionIdentityAssuranceAdapter(feed, account_id="A1")
+        feed.generate_access_token_totp()
+        assert feed.user_id == "UCC_BOUND_1"
+        assert assurance.verify_account_identity("A1", "live") is False
