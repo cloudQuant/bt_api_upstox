@@ -1,4 +1,4 @@
-"""Frozen-safe Upstox v2/v3 Trade container (`/order/trades/get-trades-for-day`, `/order/trades`)."""
+"""Frozen-safe Upstox v2/v3 Trade container (`get-trades-for-day` & `/order/trades`)."""
 
 from __future__ import annotations
 
@@ -107,9 +107,7 @@ class UpstoxTradeData(TradeData):
             self.has_been_json_encoded = True
 
         row = extract_upstox_trade_row(self.trade_data, target_trade_id=self._target_trade_id)
-        raw_ikey = str(
-            row.get("instrument_key") or row.get("instrument_token") or ""
-        ).strip()
+        raw_ikey = str(row.get("instrument_key") or row.get("instrument_token") or "").strip()
         resolved_sym: str | None = None
         if raw_ikey and "|" in raw_ikey:
             with contextlib.suppress(Exception):

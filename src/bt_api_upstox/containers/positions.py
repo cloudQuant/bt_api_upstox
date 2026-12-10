@@ -1,4 +1,4 @@
-"""Frozen-safe Upstox v2/v3 Position & Holding container (`/portfolio/short-term-positions`, `/portfolio/long-term-holdings`).
+"""Frozen-safe Upstox v2/v3 Position & Holding container (`short-term-positions`, `holdings`).
 
 Official Upstox v2 Portfolio schemas:
 - `GET /v2/portfolio/short-term-positions`:
@@ -100,11 +100,11 @@ class UpstoxPositionData(PositionData):
             self.position_data = decode_upstox_json(
                 self.position_info, container_name=type(self).__name__
             )
-            self.has_been_init_data = True
+            self.has_been_json_encoded = True
 
         row = extract_upstox_position_row(self.position_data)
         self.position_symbol_name = resolve_upstox_row_instrument_key(
-            row, fallback_symbol=self.symbol_name
+            row, fallback_symbol=self.symbol_name or ""
         )
         self.margin_type = str(row.get("product") or "D").strip().upper() or None
 

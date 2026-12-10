@@ -2,7 +2,7 @@
 
 Grounded in `https://upstox.com/developer/api-documentation/error-codes/` and endpoint docs:
 - Standard Upstox v2 error envelope:
-  `{"status": "error", "errors": [{"errorCode": "UDAPI100050", "message": "...", "propertyPath": null, "invalidValue": null}]}`
+  `{"status": "error", "errors": [{"errorCode": "UDAPI100050", "message": "..."}]}`
 - Official `UDAPI*` error codes:
   - `UDAPI10000`: Request not supported / malformed URL -> `INVALID_PARAMETER`
   - `UDAPI10005`: Too Many Requests Sent (HTTP 429) -> `RATE_LIMIT_EXCEEDED`
@@ -11,7 +11,7 @@ Grounded in `https://upstox.com/developer/api-documentation/error-codes/` and en
   - `UDAPI100016`: Invalid Credentials (OAuth code / secret invalid) -> `INVALID_API_KEY`
   - `UDAPI100036` / `UDAPI100038`: Invalid Input -> `INVALID_PARAMETER`
   - `UDAPI100050`: Invalid or expired access token -> `INVALID_API_KEY` (auth error)
-  - `UDAPI100067`: Endpoint not permitted with `extended_token` / `analytics_token` -> `PERMISSION_DENIED`
+  - `UDAPI100067`: Not permitted with `extended_token` / `analytics_token` -> `PERMISSION_DENIED`
   - `UDAPI100068`: Invalid OAuth `redirect_uri` / `client_id` -> `INVALID_API_KEY`
   - `UDAPI100073`: Your `client_id` is inactive -> `PERMISSION_DENIED`
   - `UDAPI100074`: Place Order API accessible only 5:30 AM to 12:00 AM IST -> `PERMISSION_DENIED`
@@ -156,9 +156,7 @@ def extract_upstox_error_fields(payload: Any) -> tuple[str, str, str] | None:
         and isinstance(payload.get("error"), str)
     ):
         err_code = str(payload["error"]).strip()
-        msg = str(
-            payload.get("error_description") or payload.get("message") or err_code
-        ).strip()
+        msg = str(payload.get("error_description") or payload.get("message") or err_code).strip()
         return err_code, "", msg
 
     return None
@@ -169,7 +167,9 @@ def is_upstox_payload_error(payload: Any) -> bool:
     return extract_upstox_error_fields(payload) is not None
 
 
-def _refine_message_unified_code(code: str, message: str, default: UnifiedErrorCode) -> UnifiedErrorCode:
+def _refine_message_unified_code(
+    code: str, message: str, default: UnifiedErrorCode
+) -> UnifiedErrorCode:
     lower = message.lower()
     if "insufficient" in lower or "shortfall" in lower or "margin" in lower and "exceed" in lower:
         return UnifiedErrorCode.INSUFFICIENT_BALANCE
@@ -327,7 +327,9 @@ def classify_upstox_error(
     unified_code = _refine_message_unified_code(norm_code, safe_msg, default_unified)
 
     is_ambiguous = norm_code in UPSTOX_AMBIGUOUS_WRITE_CODES or norm_code == "UPSTOX_ERROR"
-    is_auth = norm_code in UPSTOX_AUTH_ERROR_CODES or unified_code == UnifiedErrorCode.INVALID_API_KEY
+    is_auth = (
+        norm_code in UPSTOX_AUTH_ERROR_CODES or unified_code == UnifiedErrorCode.INVALID_API_KEY
+    )
     return ClassifiedUpstoxError(
         code=norm_code,
         property_path=prop_path,

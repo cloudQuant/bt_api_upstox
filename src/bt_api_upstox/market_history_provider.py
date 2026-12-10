@@ -45,9 +45,7 @@ _ENTITLEMENT_REF = "upstox-market-data-v2"
 _MAX_REQUEST_TIMEOUT_SECONDS = 300.0
 _UPSTOX_PAGE_LIMIT = 500
 _MAX_SCAN_WINDOWS = 16
-UPSTOX_HISTORY_TIMEFRAMES: frozenset[str] = frozenset(
-    {"1m", "5m", "15m", "30m", "1h", "1d", "1w", "1M"}
-)
+UPSTOX_HISTORY_TIMEFRAMES: frozenset[str] = frozenset({"1m", "5m", "15m", "30m", "1h", "1d", "1w"})
 
 
 class UpstoxMarketHistoryProviderError(RuntimeError):

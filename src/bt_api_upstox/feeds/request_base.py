@@ -76,7 +76,7 @@ def _serialize_json_sequence(items: Sequence[Any]) -> str:
 
 
 def build_default_upstox_rate_limiter(*, sebi_registered_algo: bool = False) -> RateLimiter:
-    """Build official Upstox v2/v3 rate limiter (`10/s` orders or `50/s` SEBI algo, `50/s` global)."""
+    """Build Upstox v2/v3 rate limiter (`10/s` orders or `50/s` SEBI algo, `50/s` global)."""
     order_rps = 50 if sebi_registered_algo else 10
     return RateLimiter(
         [
@@ -643,7 +643,7 @@ class UpstoxRequestData(Feed, RestFeedMixin):
         *,
         redirect_uri: str | None = None,
     ) -> RequestData:
-        """Call Step-2 `POST /v2/login/authorization/token` (`application/x-www-form-urlencoded`)."""
+        """Call `POST /v2/login/authorization/token` (`application/x-www-form-urlencoded`)."""
         form_data = build_upstox_oauth_token_form(
             self._credential_binding,
             code=code,
@@ -658,7 +658,8 @@ class UpstoxRequestData(Feed, RestFeedMixin):
         )
         raw = resp.get_input_data()
         if isinstance(raw, Mapping) and not is_upstox_payload_error(raw):
-            inner = raw.get("data") if isinstance(raw.get("data"), Mapping) else raw
+            data_cand = raw.get("data")
+            inner: Mapping[str, Any] = data_cand if isinstance(data_cand, Mapping) else raw
             tok = str(inner.get("access_token") or "").strip()
             if tok:
                 self._update_access_tokens(
@@ -675,7 +676,7 @@ class UpstoxRequestData(Feed, RestFeedMixin):
         expected_state: str | None = None,
         redirect_uri: str | None = None,
     ) -> RequestData:
-        """Extract `?code=...` from OAuth redirect URL and exchange it for a daily `access_token`."""
+        """Extract `?code=...` from redirect URL and exchange it for a daily `access_token`."""
         auth_code = extract_auth_code_from_redirect(redirect_url, expected_state=expected_state)
         return self.exchange_oauth_code_for_token(auth_code, redirect_uri=redirect_uri)
 
@@ -721,13 +722,14 @@ class UpstoxRequestData(Feed, RestFeedMixin):
         )
         raw = resp.get_input_data()
         if isinstance(raw, Mapping) and not is_upstox_payload_error(raw):
-            inner = raw.get("data") if isinstance(raw.get("data"), Mapping) else raw
-            tok = str(inner.get("access_token") or "").strip()
+            data_cand = raw.get("data")
+            inner_totp: Mapping[str, Any] = data_cand if isinstance(data_cand, Mapping) else raw
+            tok = str(inner_totp.get("access_token") or "").strip()
             if tok:
                 self._update_access_tokens(
                     tok,
-                    extended_token=str(inner.get("extended_token") or "") or None,
-                    user_id=str(inner.get("user_id") or "") or None,
+                    extended_token=str(inner_totp.get("extended_token") or "") or None,
+                    user_id=str(inner_totp.get("user_id") or "") or None,
                 )
         return resp
 
@@ -737,7 +739,7 @@ class UpstoxRequestData(Feed, RestFeedMixin):
         client_id: str | None = None,
         client_secret: str | None = None,
     ) -> RequestData:
-        """Call semi-automated Indie token request (`POST /v3/login/auth/token/request/{client_id}`)."""
+        """Call Indie token request (`POST /v3/login/auth/token/request/{client_id}`)."""
         cid = validate_no_control_chars(
             str(client_id or self._credential_binding.api_key or "").strip(),
             field_name="client_id",
@@ -767,7 +769,9 @@ class UpstoxRequestData(Feed, RestFeedMixin):
         """Download and decompress BOD `{complete,NSE,BSE,MCX,suspended}.json.gz`."""
         if self._is_closed:
             raise ContractError("[UPSTOX] UpstoxRequestData is already closed")
-        clean_ex = validate_no_control_chars(str(exchange or "complete").strip(), field_name="exchange")
+        clean_ex = validate_no_control_chars(
+            str(exchange or "complete").strip(), field_name="exchange"
+        )
         path = f"/{clean_ex}.json.gz"
         client = self.instruments_http_engine._get_client()
         resp = client.get(path, headers={"Accept": "application/json, application/gzip"})
@@ -783,7 +787,9 @@ class UpstoxRequestData(Feed, RestFeedMixin):
         """Download and decompress BOD `{complete,NSE,BSE,MCX,suspended}.csv.gz`."""
         if self._is_closed:
             raise ContractError("[UPSTOX] UpstoxRequestData is already closed")
-        clean_ex = validate_no_control_chars(str(exchange or "complete").strip(), field_name="exchange")
+        clean_ex = validate_no_control_chars(
+            str(exchange or "complete").strip(), field_name="exchange"
+        )
         path = f"/{clean_ex}.csv.gz"
         client = self.instruments_http_engine._get_client()
         resp = client.get(path, headers={"Accept": "text/csv, application/gzip"})

@@ -136,8 +136,10 @@ def project_single_upstox_instrument_row(
     # Detect JSON vs CSV heuristic if `tick_in_paisa` not explicitly supplied:
     # Upstox BOD JSON uses `trading_symbol` + numeric `tick_size` in paisa; CSV uses `tradingsymbol`
     inferred_paisa = tick_in_paisa
-    if inferred_paisa is None and "trading_symbol" in row and isinstance(
-        row.get("tick_size"), int | float
+    if (
+        inferred_paisa is None
+        and "trading_symbol" in row
+        and isinstance(row.get("tick_size"), int | float)
     ):
         inferred_paisa = True
     tick_dec = _normalize_upstox_tick_size(

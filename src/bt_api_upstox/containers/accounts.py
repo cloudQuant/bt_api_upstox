@@ -1,4 +1,4 @@
-"""Frozen-safe Upstox v2/v3 Balance & Account containers (`/user/get-funds-and-margin`, `/user/profile`)."""
+"""Frozen-safe Upstox v2/v3 Balance & Account containers (`get-funds-and-margin`, `profile`)."""
 
 from __future__ import annotations
 
@@ -76,7 +76,7 @@ class UpstoxBalanceData(BalanceData):
 
 
 class UpstoxAccountData(AccountData):
-    """Frozen-safe Upstox account container (`GET /user/get-funds-and-margin` & `GET /user/profile`)."""
+    """Frozen-safe Upstox account container (`get-funds-and-margin` & `profile`)."""
 
     def __init__(
         self,

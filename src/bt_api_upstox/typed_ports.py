@@ -4,7 +4,7 @@ Implements:
 - `UpstoxSymbolCodec` (`SymbolCodecPort`)
 - `UpstoxStreamAdapter` (`MarketStreamPort`):
   - Builds official Upstox Market Data Feed V3/V2 binary UTF-8 JSON subscription frames
-    (`{"guid": "...", "method": "sub"|"change_mode"|"unsub", "data": {"mode": "ltpc"|"full"|..., "instrumentKeys": [...]}}`).
+    (`{"guid": "...", "method": "sub"|"change_mode"|"unsub", "data": {...}}`).
   - Decodes official Upstox `MarketDataFeed.proto` / `MarketDataFeedV3.proto` binary Proto3
     `FeedResponse` packets (`type`, `map<string, Feed> feeds`, `currentTs`, `LTPC`, `FullFeed`,
     `MarketFullFeed`, `IndexFullFeed`, `MarketLevel.bidAskQuote`) without external `protobuf` deps,
@@ -384,7 +384,7 @@ def build_upstox_ws_subscription_frame(
         )
     if norm_method not in _WS_METHODS:
         raise ContractError(
-            f"[UPSTOX] Unsupported WS subscription method {method!r}; expected {sorted(_WS_METHODS)}"
+            f"[UPSTOX] Unsupported WS method {method!r}; expected {sorted(_WS_METHODS)}"
         )
     codec = UpstoxSymbolCodec("STK")
     keys: list[str] = []
@@ -600,9 +600,7 @@ class UpstoxStreamAdapter(MarketStreamPort):
             return ()
 
         oid = str(parsed.get("order_id") or "").strip()
-        raw_ikey = str(
-            parsed.get("instrument_key") or parsed.get("instrument_token") or ""
-        ).strip()
+        raw_ikey = str(parsed.get("instrument_key") or parsed.get("instrument_token") or "").strip()
         if not oid or not raw_ikey or "|" not in raw_ikey:
             return ()
 
@@ -849,7 +847,8 @@ class UpstoxMarketSessionAdapter(MarketSessionProviderPort):
         with contextlib.suppress(Exception):
             raw = self._feed.get_market_status(exchange).get_input_data()
             if isinstance(raw, Mapping) and not is_upstox_payload_error(raw):
-                inner = raw.get("data") if isinstance(raw.get("data"), Mapping) else raw
+                data_cand = raw.get("data")
+                inner: Mapping[str, Any] = data_cand if isinstance(data_cand, Mapping) else raw
                 status_str = str(inner.get("status") or "").strip().upper()
                 return "OPEN" in status_str
         return False
@@ -929,12 +928,8 @@ class UpstoxOrderPositionEvidenceAdapter(OrderPositionEvidencePort):
             pos_raw = self._feed.get_positions().get_input_data()
             if is_upstox_payload_error(ord_raw) or is_upstox_payload_error(pos_raw):
                 return False
-            ord_list = (
-                ord_raw.get("data") if isinstance(ord_raw, Mapping) else ord_raw
-            )
-            pos_list = (
-                pos_raw.get("data") if isinstance(pos_raw, Mapping) else pos_raw
-            )
+            ord_list = ord_raw.get("data") if isinstance(ord_raw, Mapping) else ord_raw
+            pos_list = pos_raw.get("data") if isinstance(pos_raw, Mapping) else pos_raw
             return isinstance(ord_list, list) and isinstance(pos_list, list)
         except Exception:
             return False

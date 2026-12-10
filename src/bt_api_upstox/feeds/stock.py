@@ -22,6 +22,7 @@ from bt_api_upstox.containers import (
     UpstoxTradeData,
     expand_upstox_historical_bars,
 )
+from bt_api_upstox.errors import is_upstox_payload_error
 from bt_api_upstox.feeds.request_base import UpstoxRequestData
 from bt_api_upstox.instrument_rules import parse_upstox_instruments_json
 from bt_api_upstox.normalization import (
@@ -54,6 +55,10 @@ def _extract_rows_list(raw: Any) -> list[Mapping[str, Any]]:
     return []
 
 
+def _norm_result(items: list[Any], raw: Any) -> tuple[list[Any], bool]:
+    return items, not is_upstox_payload_error(raw)
+
+
 class UpstoxRequestDataStock(UpstoxRequestData):
     """Complete Upstox API v2/v3 feed covering Orders, Portfolio, Quotes, Candles, & WS Auth."""
 
@@ -70,9 +75,10 @@ class UpstoxRequestDataStock(UpstoxRequestData):
             "get_profile",
             extra_data=extra_data,
             operation_kind="read",
-            normalize_func=lambda raw, ed: [
-                UpstoxAccountData(raw, "INR", ed.get("asset_type", "STK"), True).init_data()
-            ],
+            normalize_func=lambda raw, ed: _norm_result(
+                [UpstoxAccountData(raw, "INR", ed.get("asset_type", "STK"), True).init_data()],
+                raw,
+            ),
         )
 
     def get_account(
@@ -106,15 +112,18 @@ class UpstoxRequestDataStock(UpstoxRequestData):
             params=params or None,
             extra_data=extra_data,
             operation_kind="read",
-            normalize_func=lambda raw, ed: [
-                UpstoxBalanceData(
-                    raw,
-                    "INR",
-                    ed.get("asset_type", "STK"),
-                    True,
-                    account_id=self.user_id or None,
-                ).init_data()
-            ],
+            normalize_func=lambda raw, ed: _norm_result(
+                [
+                    UpstoxBalanceData(
+                        raw,
+                        "INR",
+                        ed.get("asset_type", "STK"),
+                        True,
+                        account_id=self.user_id or None,
+                    ).init_data()
+                ],
+                raw,
+            ),
         )
 
     def get_balance(
@@ -197,7 +206,9 @@ class UpstoxRequestDataStock(UpstoxRequestData):
         """`POST /v2/charges/margin` (up to 20 instruments)."""
         if not instruments or len(instruments) > 20:
             raise ContractError("[UPSTOX] calculate_margin requires 1..20 instruments")
-        return self.request("post_margin", body={"instruments": list(instruments)}, operation_kind="read")
+        return self.request(
+            "post_margin", body={"instruments": list(instruments)}, operation_kind="read"
+        )
 
     # ------------------------------------------------------------------
     # 2. Market Quotes, LTP, OHLC, Depth & Option Chain (v2/v3)
@@ -230,11 +241,14 @@ class UpstoxRequestDataStock(UpstoxRequestData):
             params={"instrument_key": joined},
             extra_data={"symbol_name": primary, **(dict(extra_data) if extra_data else {})},
             operation_kind="read",
-            normalize_func=lambda raw, ed: [
-                UpstoxTickerData(
-                    raw, ed.get("symbol_name", primary), ed.get("asset_type", "STK"), True
-                ).init_data()
-            ],
+            normalize_func=lambda raw, ed: _norm_result(
+                [
+                    UpstoxTickerData(
+                        raw, ed.get("symbol_name", primary), ed.get("asset_type", "STK"), True
+                    ).init_data()
+                ],
+                raw,
+            ),
         )
 
     def get_ltp(
@@ -252,11 +266,14 @@ class UpstoxRequestDataStock(UpstoxRequestData):
             params={"instrument_key": joined},
             extra_data={"symbol_name": primary, **(dict(extra_data) if extra_data else {})},
             operation_kind="read",
-            normalize_func=lambda raw, ed: [
-                UpstoxTickerData(
-                    raw, ed.get("symbol_name", primary), ed.get("asset_type", "STK"), True
-                ).init_data()
-            ],
+            normalize_func=lambda raw, ed: _norm_result(
+                [
+                    UpstoxTickerData(
+                        raw, ed.get("symbol_name", primary), ed.get("asset_type", "STK"), True
+                    ).init_data()
+                ],
+                raw,
+            ),
         )
 
     def get_ohlc(
@@ -276,15 +293,18 @@ class UpstoxRequestDataStock(UpstoxRequestData):
             params={"instrument_key": joined, "interval": iv},
             extra_data={"symbol_name": primary, **(dict(extra_data) if extra_data else {})},
             operation_kind="read",
-            normalize_func=lambda raw, ed: [
-                UpstoxTickerData(
-                    raw, ed.get("symbol_name", primary), ed.get("asset_type", "STK"), True
-                ).init_data()
-            ],
+            normalize_func=lambda raw, ed: _norm_result(
+                [
+                    UpstoxTickerData(
+                        raw, ed.get("symbol_name", primary), ed.get("asset_type", "STK"), True
+                    ).init_data()
+                ],
+                raw,
+            ),
         )
 
     def get_tick(self, symbol: Any, extra_data: Any = None, **kwargs: Any) -> RequestData:
-        """Standard `Feed.get_tick` backed by `GET /v2/market-quote/ltp` (or full quote if `full=True`)."""
+        """Standard `Feed.get_tick` backed by `GET /v2/market-quote/ltp` (or full quote)."""
         if kwargs.get("full"):
             return self.get_full_market_quote(
                 str(symbol),
@@ -313,11 +333,14 @@ class UpstoxRequestDataStock(UpstoxRequestData):
                 **(dict(extra_data) if isinstance(extra_data, Mapping) else {}),
             },
             operation_kind="read",
-            normalize_func=lambda raw, ed: [
-                UpstoxOrderBookData(
-                    raw, ed.get("symbol_name", primary), ed.get("asset_type", "STK"), True
-                ).init_data()
-            ],
+            normalize_func=lambda raw, ed: _norm_result(
+                [
+                    UpstoxOrderBookData(
+                        raw, ed.get("symbol_name", primary), ed.get("asset_type", "STK"), True
+                    ).init_data()
+                ],
+                raw,
+            ),
         )
 
     def get_option_contracts(
@@ -385,11 +408,18 @@ class UpstoxRequestDataStock(UpstoxRequestData):
             },
             extra_data={"symbol_name": canon, **(dict(extra_data) if extra_data else {})},
             operation_kind="read",
-            normalize_func=lambda raw, ed: expand_upstox_historical_bars(
-                raw,
-                symbol_name=ed.get("symbol_name", canon),
-                timeframe=interval,
-                asset_type=ed.get("asset_type", "STK"),
+            normalize_func=lambda raw, ed: (
+                (
+                    expand_upstox_historical_bars(
+                        raw,
+                        symbol_name=ed.get("symbol_name", canon),
+                        timeframe=interval,
+                        asset_type=ed.get("asset_type", "STK"),
+                    ),
+                    True,
+                )
+                if not is_upstox_payload_error(raw)
+                else ([], False)
             ),
         )
 
@@ -400,18 +430,25 @@ class UpstoxRequestDataStock(UpstoxRequestData):
         interval: str = "1minute",
         extra_data: Mapping[str, Any] | None = None,
     ) -> RequestData:
-        """`GET /v2/historical-candle/intraday/{instrument_key}/{interval}` (`1minute` | `30minute`)."""
+        """`GET /v2/historical-candle/intraday/{instrument_key}/{interval}` (`1m` | `30m`)."""
         canon = self._codec.to_canonical_symbol(symbol)
         return self.request(
             "get_intraday_candle",
             path_params={"instrument_key": canon, "interval": interval},
             extra_data={"symbol_name": canon, **(dict(extra_data) if extra_data else {})},
             operation_kind="read",
-            normalize_func=lambda raw, ed: expand_upstox_historical_bars(
-                raw,
-                symbol_name=ed.get("symbol_name", canon),
-                timeframe=interval,
-                asset_type=ed.get("asset_type", "STK"),
+            normalize_func=lambda raw, ed: (
+                (
+                    expand_upstox_historical_bars(
+                        raw,
+                        symbol_name=ed.get("symbol_name", canon),
+                        timeframe=interval,
+                        asset_type=ed.get("asset_type", "STK"),
+                    ),
+                    True,
+                )
+                if not is_upstox_payload_error(raw)
+                else ([], False)
             ),
         )
 
@@ -438,11 +475,18 @@ class UpstoxRequestDataStock(UpstoxRequestData):
             },
             extra_data={"symbol_name": canon, **(dict(extra_data) if extra_data else {})},
             operation_kind="read",
-            normalize_func=lambda raw, ed: expand_upstox_historical_bars(
-                raw,
-                symbol_name=ed.get("symbol_name", canon),
-                timeframe=f"{unit}/{interval}",
-                asset_type=ed.get("asset_type", "STK"),
+            normalize_func=lambda raw, ed: (
+                (
+                    expand_upstox_historical_bars(
+                        raw,
+                        symbol_name=ed.get("symbol_name", canon),
+                        timeframe=f"{unit}/{interval}",
+                        asset_type=ed.get("asset_type", "STK"),
+                    ),
+                    True,
+                )
+                if not is_upstox_payload_error(raw)
+                else ([], False)
             ),
         )
 
@@ -461,11 +505,18 @@ class UpstoxRequestDataStock(UpstoxRequestData):
             path_params={"instrument_key": canon, "unit": unit, "interval": interval},
             extra_data={"symbol_name": canon, **(dict(extra_data) if extra_data else {})},
             operation_kind="read",
-            normalize_func=lambda raw, ed: expand_upstox_historical_bars(
-                raw,
-                symbol_name=ed.get("symbol_name", canon),
-                timeframe=f"{unit}/{interval}",
-                asset_type=ed.get("asset_type", "STK"),
+            normalize_func=lambda raw, ed: (
+                (
+                    expand_upstox_historical_bars(
+                        raw,
+                        symbol_name=ed.get("symbol_name", canon),
+                        timeframe=f"{unit}/{interval}",
+                        asset_type=ed.get("asset_type", "STK"),
+                    ),
+                    True,
+                )
+                if not is_upstox_payload_error(raw)
+                else ([], False)
             ),
         )
 
@@ -477,7 +528,7 @@ class UpstoxRequestDataStock(UpstoxRequestData):
         extra_data: Any = None,
         **kwargs: Any,
     ) -> RequestData:
-        """Standard `Feed.get_kline` routing v2 native intervals & v3 granular intervals (`5m`, `15m`, `1h`)."""
+        """Standard `Feed.get_kline` routing v2 native intervals & v3 granular intervals."""
         canon = self._codec.to_canonical_symbol(str(symbol))
         tf = normalize_upstox_timeframe(period)
         ed = dict(extra_data) if isinstance(extra_data, Mapping) else {}
@@ -560,7 +611,6 @@ class UpstoxRequestDataStock(UpstoxRequestData):
         }
         if clean_tag:
             body["tag"] = clean_tag
-        # Official Upstox 2026 rule: MARKET & SL-M orders require market_protection (-1 auto or 1..25)
         if otype in {"MARKET", "SL-M"}:
             mp = -1 if market_protection is None else int(market_protection)
             body["market_protection"] = mp
@@ -578,9 +628,10 @@ class UpstoxRequestDataStock(UpstoxRequestData):
             algo_name=algo_name,
             client_order_id=clean_tag or None,
             extra_data={"symbol_name": canon},
-            normalize_func=lambda raw, ed: [
-                UpstoxOrderData(raw, canon, ed.get("asset_type", "STK"), True).init_data()
-            ],
+            normalize_func=lambda raw, ed: _norm_result(
+                [UpstoxOrderData(raw, canon, ed.get("asset_type", "STK"), True).init_data()],
+                raw,
+            ),
         )
 
     def make_order(
@@ -609,7 +660,10 @@ class UpstoxRequestDataStock(UpstoxRequestData):
         ed = extra_data if isinstance(extra_data, Mapping) else {}
         prod = str(kwargs.get("product") or ed.get("product") or "D")
         val = str(kwargs.get("validity") or ed.get("validity") or "DAY")
-        trig = kwargs.get("trigger_price", ed.get("trigger_price", "0"))
+        raw_trig = kwargs.get("trigger_price")
+        if raw_trig is None:
+            raw_trig = ed.get("trigger_price")
+        trig_dec = to_decimal(raw_trig, "0")
         return self.place_order(
             symbol=str(symbol),
             transaction_type=txn,
@@ -617,8 +671,8 @@ class UpstoxRequestDataStock(UpstoxRequestData):
             order_type=type_part,
             product=prod,
             validity=val,
-            price=price if price is not None else Decimal("0"),
-            trigger_price=trig,
+            price=to_decimal(price, "0") if price is not None else Decimal("0"),
+            trigger_price=trig_dec,
             tag=client_order_id,
             use_v3=bool(kwargs.get("use_v3", False)),
         )
@@ -670,9 +724,10 @@ class UpstoxRequestDataStock(UpstoxRequestData):
             operation_kind="write",
             algo_name=algo_name,
             extra_data={"symbol_name": symbol},
-            normalize_func=lambda raw, ed: [
-                UpstoxOrderData(raw, symbol, ed.get("asset_type", "STK"), True).init_data()
-            ],
+            normalize_func=lambda raw, ed: _norm_result(
+                [UpstoxOrderData(raw, symbol, ed.get("asset_type", "STK"), True).init_data()],
+                raw,
+            ),
         )
 
     def cancel_order(
@@ -698,9 +753,10 @@ class UpstoxRequestDataStock(UpstoxRequestData):
                 "symbol_name": sym_str,
                 **(dict(extra_data) if isinstance(extra_data, Mapping) else {}),
             },
-            normalize_func=lambda raw, ed: [
-                UpstoxOrderData(raw, sym_str, ed.get("asset_type", "STK"), True).init_data()
-            ],
+            normalize_func=lambda raw, ed: _norm_result(
+                [UpstoxOrderData(raw, sym_str, ed.get("asset_type", "STK"), True).init_data()],
+                raw,
+            ),
         )
 
     def place_multi_order(self, orders: Sequence[Mapping[str, Any]]) -> RequestData:
@@ -733,7 +789,7 @@ class UpstoxRequestDataStock(UpstoxRequestData):
         segment: str | None = None,
         tag: str | None = None,
     ) -> RequestData:
-        """`POST /v2/order/positions/exit` (liquidates open positions; never wired to `cancel_all`)."""
+        """`POST /v2/order/positions/exit` (exits open positions; never wired to `cancel_all`)."""
         params: dict[str, Any] = {}
         if segment and str(segment).strip():
             params["segment"] = validate_no_control_chars(
@@ -749,10 +805,13 @@ class UpstoxRequestDataStock(UpstoxRequestData):
             "get_order_book",
             extra_data=extra_data,
             operation_kind="read",
-            normalize_func=lambda raw, ed: [
-                UpstoxOrderData(row, "", ed.get("asset_type", "STK"), True).init_data()
-                for row in _extract_rows_list(raw)
-            ],
+            normalize_func=lambda raw, ed: _norm_result(
+                [
+                    UpstoxOrderData(row, "", ed.get("asset_type", "STK"), True).init_data()
+                    for row in _extract_rows_list(raw)
+                ],
+                raw,
+            ),
         )
 
     def get_open_orders(
@@ -782,9 +841,10 @@ class UpstoxRequestDataStock(UpstoxRequestData):
             params={"order_id": oid},
             extra_data={"symbol_name": symbol, **(dict(extra_data) if extra_data else {})},
             operation_kind="read",
-            normalize_func=lambda raw, ed: [
-                UpstoxOrderData(raw, symbol, ed.get("asset_type", "STK"), True).init_data()
-            ],
+            normalize_func=lambda raw, ed: _norm_result(
+                [UpstoxOrderData(raw, symbol, ed.get("asset_type", "STK"), True).init_data()],
+                raw,
+            ),
         )
 
     def get_order_history(
@@ -795,7 +855,7 @@ class UpstoxRequestDataStock(UpstoxRequestData):
         symbol: str = "",
         extra_data: Mapping[str, Any] | None = None,
     ) -> RequestData:
-        """`GET /v2/order/history?order_id=...&tag=...` (at least one of `order_id` or `tag` required)."""
+        """`GET /v2/order/history?order_id=...&tag=...` (requires `order_id` or `tag`)."""
         params: dict[str, str] = {}
         if order_id and str(order_id).strip():
             params["order_id"] = validate_no_control_chars(
@@ -810,9 +870,10 @@ class UpstoxRequestDataStock(UpstoxRequestData):
             params=params,
             extra_data={"symbol_name": symbol, **(dict(extra_data) if extra_data else {})},
             operation_kind="read",
-            normalize_func=lambda raw, ed: [
-                UpstoxOrderData(raw, symbol, ed.get("asset_type", "STK"), True).init_data()
-            ],
+            normalize_func=lambda raw, ed: _norm_result(
+                [UpstoxOrderData(raw, symbol, ed.get("asset_type", "STK"), True).init_data()],
+                raw,
+            ),
         )
 
     def query_order(
@@ -822,7 +883,7 @@ class UpstoxRequestDataStock(UpstoxRequestData):
         extra_data: Any = None,
         **kwargs: Any,
     ) -> RequestData:
-        """Standard `Feed.query_order` supporting lookup by `order_id` or `tag` (`client_order_id`)."""
+        """Standard `Feed.query_order` supporting lookup by `order_id` or `tag`."""
         tag = kwargs.get("tag") or kwargs.get("client_order_id")
         ed = extra_data if isinstance(extra_data, Mapping) else None
         if order_id is not None and str(order_id).strip():
@@ -837,10 +898,13 @@ class UpstoxRequestDataStock(UpstoxRequestData):
             "get_trades_for_day",
             extra_data=extra_data,
             operation_kind="read",
-            normalize_func=lambda raw, ed: [
-                UpstoxTradeData(row, "", ed.get("asset_type", "STK"), True).init_data()
-                for row in _extract_rows_list(raw)
-            ],
+            normalize_func=lambda raw, ed: _norm_result(
+                [
+                    UpstoxTradeData(row, "", ed.get("asset_type", "STK"), True).init_data()
+                    for row in _extract_rows_list(raw)
+                ],
+                raw,
+            ),
         )
 
     def get_order_trades(self, order_id: str, *, symbol: str = "") -> RequestData:
@@ -852,10 +916,13 @@ class UpstoxRequestDataStock(UpstoxRequestData):
             "get_order_trades",
             params={"order_id": oid},
             operation_kind="read",
-            normalize_func=lambda raw, ed: [
-                UpstoxTradeData(row, symbol, ed.get("asset_type", "STK"), True).init_data()
-                for row in _extract_rows_list(raw)
-            ],
+            normalize_func=lambda raw, ed: _norm_result(
+                [
+                    UpstoxTradeData(row, symbol, ed.get("asset_type", "STK"), True).init_data()
+                    for row in _extract_rows_list(raw)
+                ],
+                raw,
+            ),
         )
 
     def get_historical_trades(
@@ -884,10 +951,12 @@ class UpstoxRequestDataStock(UpstoxRequestData):
         self,
         symbol: Any = None,
         count: int = 100,
+        start_time: Any = None,
+        end_time: Any = None,
         extra_data: Any = None,
         **kwargs: Any,
     ) -> RequestData:
-        del symbol, count, kwargs
+        del symbol, count, start_time, end_time, kwargs
         return self.get_trades_for_day(
             extra_data=extra_data if isinstance(extra_data, Mapping) else None
         )
@@ -906,14 +975,16 @@ class UpstoxRequestDataStock(UpstoxRequestData):
         gid = validate_no_control_chars(str(gtt_order_id or "").strip(), field_name="gtt_order_id")
         if not gid:
             raise ContractError("[UPSTOX] cancel_gtt_order requires gtt_order_id")
-        return self.request(
-            "cancel_gtt_order", body={"gtt_order_id": gid}, operation_kind="write"
-        )
+        return self.request("cancel_gtt_order", body={"gtt_order_id": gid}, operation_kind="write")
 
     def get_gtt_orders(self, *, gtt_order_id: str | None = None) -> RequestData:
         """`GET /v3/order/gtt`."""
         params = (
-            {"gtt_order_id": validate_no_control_chars(gtt_order_id.strip(), field_name="gtt_order_id")}
+            {
+                "gtt_order_id": validate_no_control_chars(
+                    gtt_order_id.strip(), field_name="gtt_order_id"
+                )
+            }
             if gtt_order_id
             else None
         )
@@ -928,10 +999,13 @@ class UpstoxRequestDataStock(UpstoxRequestData):
             "get_positions",
             extra_data=extra_data,
             operation_kind="read",
-            normalize_func=lambda raw, ed: [
-                UpstoxPositionData(row, "", ed.get("asset_type", "STK"), True).init_data()
-                for row in _extract_rows_list(raw)
-            ],
+            normalize_func=lambda raw, ed: _norm_result(
+                [
+                    UpstoxPositionData(row, "", ed.get("asset_type", "STK"), True).init_data()
+                    for row in _extract_rows_list(raw)
+                ],
+                raw,
+            ),
         )
 
     def get_position(
@@ -951,10 +1025,13 @@ class UpstoxRequestDataStock(UpstoxRequestData):
             "get_holdings",
             extra_data=extra_data,
             operation_kind="read",
-            normalize_func=lambda raw, ed: [
-                UpstoxPositionData(row, "", ed.get("asset_type", "STK"), True).init_data()
-                for row in _extract_rows_list(raw)
-            ],
+            normalize_func=lambda raw, ed: _norm_result(
+                [
+                    UpstoxPositionData(row, "", ed.get("asset_type", "STK"), True).init_data()
+                    for row in _extract_rows_list(raw)
+                ],
+                raw,
+            ),
         )
 
     def get_mtf_positions(self) -> RequestData:
@@ -1054,6 +1131,8 @@ class UpstoxRequestDataStock(UpstoxRequestData):
                 "asset_type": self.asset_type,
                 "request_type": "get_exchange_info",
             },
+            status=True,
+            normalize_func=lambda raw, _ed: (raw, True),
         )
 
     def authorize_market_data_feed(self, *, use_v2_deprecated: bool = False) -> RequestData:
@@ -1070,18 +1149,17 @@ class UpstoxRequestDataStock(UpstoxRequestData):
         *,
         update_types: Sequence[str] = ("order", "position", "holding"),
     ) -> RequestData:
-        """Call `GET /v2/feed/portfolio-stream-feed/authorize?update_types=order,position,holding`."""
+        """Call `GET /v2/feed/portfolio-stream-feed/authorize?update_types=...`."""
         allowed = {"order", "gtt_order", "position", "holding"}
         cleaned: list[str] = []
         for ut in update_types:
             norm = str(ut).strip().lower()
             if norm not in allowed:
                 raise ContractError(
-                    f"[UPSTOX] Unsupported portfolio stream update_type {ut!r}; expected {sorted(allowed)}"
+                    f"[UPSTOX] Unsupported portfolio stream update_type {ut!r}; "
+                    f"expected {sorted(allowed)}"
                 )
             if norm not in cleaned:
                 cleaned.append(norm)
         params = {"update_types": ",".join(cleaned)} if cleaned else None
-        return self.request(
-            "authorize_portfolio_stream_feed", params=params, operation_kind="read"
-        )
+        return self.request("authorize_portfolio_stream_feed", params=params, operation_kind="read")

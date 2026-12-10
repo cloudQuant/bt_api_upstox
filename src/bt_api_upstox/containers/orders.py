@@ -160,9 +160,7 @@ class UpstoxOrderData(OrderData):
         exch = str(row.get("exchange") or "").strip().upper()
         self.order_exchange_id = exch or None
 
-        raw_ikey = str(
-            row.get("instrument_key") or row.get("instrument_token") or ""
-        ).strip()
+        raw_ikey = str(row.get("instrument_key") or row.get("instrument_token") or "").strip()
         resolved_sym: str | None = None
         if raw_ikey and "|" in raw_ikey:
             with contextlib.suppress(Exception):

@@ -1,4 +1,4 @@
-"""Upstox API v2/v3 route driver implementing `RouteDriverPort` (11+ methods) & `DirectWriteProviderPort`.
+"""Upstox API v2/v3 route driver implementing `RouteDriverPort` & `DirectWriteProviderPort`.
 
 Strict three-mode environment & backend separation:
 1. `environment='live'` (`execution_backend='venue_live'`):
@@ -923,7 +923,7 @@ class UpstoxLiveRouteDriver(UpstoxPaperExecutionMixin):
             return tuple(p for p in self._paper_positions.values() if p.account_id == account_id)
 
     def fetch_holdings(self, account_id: str) -> tuple[PositionSnapshot, ...]:
-        """Fetch long-term demat CNC holdings via official `GET /v2/portfolio/long-term-holdings`."""
+        """Fetch demat CNC holdings via `GET /v2/portfolio/long-term-holdings`."""
         self._ensure_open()
         if not self.is_remote_backend:
             return ()

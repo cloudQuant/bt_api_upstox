@@ -3,7 +3,7 @@
 IMPORTANT EVIDENCE BOUNDARY:
 - Active ONLY when `execution_backend == "local_paper"` (`environment == "paper"`).
 - Every emitted snapshot sets `venue_extensions["execution_backend"] = "local_paper"` and
-  `venue_extensions["simulated"] = True` so local paper state is NEVER confused with real Upstox I/O.
+  `venue_extensions["simulated"] = True` so local paper state is never confused with real I/O.
 - Resting `LIMIT` orders remain `OrderLifecycleStatus.OPEN` until crossed by an explicitly seeded
   BBO (`seed_ticker`), and tick/lot/tag rules match live Upstox API v2 invariants.
 """

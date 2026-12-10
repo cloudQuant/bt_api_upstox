@@ -1,4 +1,4 @@
-"""Normalization policy, v1->v2 enum migration, Decimal precision, IST timestamps, and `tag` rules."""
+"""Normalization policy, v1->v2 enum migration, Decimal precision, IST time, and `tag` rules."""
 
 from __future__ import annotations
 
@@ -175,9 +175,7 @@ def resolve_upstox_order_quantity(
             f"[UPSTOX] Quantity {units_dec} is not an exact multiple of lot_size {lot_size}"
         )
     if spec is not None and spec.max_qty is not None and units_dec > spec.max_qty:
-        raise ContractError(
-            f"[UPSTOX] Quantity {units_dec} exceeds freeze/max_qty {spec.max_qty}"
-        )
+        raise ContractError(f"[UPSTOX] Quantity {units_dec} exceeds freeze/max_qty {spec.max_qty}")
     snap_qty = qty if request.quantity_unit in {"lots", "contracts"} else units_dec
     return int(units_dec), snap_qty
 
@@ -364,7 +362,7 @@ def parse_upstox_timestamp_utc(raw_ts: Any) -> datetime:
 
 
 def normalize_upstox_timeframe(timeframe: str) -> UpstoxTimeframeSpec:
-    """Normalize timeframe string to `UpstoxTimeframeSpec` (`1m`, `5m`, `15m`, `30m`, `1h`, `1d`, `1w`, `1M`)."""
+    """Normalize timeframe string to `UpstoxTimeframeSpec` (`1m`..`1M`)."""
     raw = str(timeframe or "").strip()
     key = "1mo" if raw == "1M" else raw.lower()
     spec = _TIMEFRAME_MAP.get(key)

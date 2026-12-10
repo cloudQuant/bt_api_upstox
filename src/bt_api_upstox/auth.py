@@ -27,7 +27,8 @@ import base64
 import json
 import re
 from collections.abc import Mapping, MutableMapping
-from datetime import UTC, datetime, time as dt_time, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
+from datetime import time as dt_time
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
@@ -222,7 +223,7 @@ def has_usable_upstox_token(
     *,
     environment: str = "live",
 ) -> bool:
-    """Return True if a usable read token (`access_token`, `analytics_token`, or UAT token) exists."""
+    """Return True if a usable read token (`access_token`, `analytics_token`, or UAT) exists."""
     tok, _kind = _select_token_for_call(binding, environment=environment, for_write=False)
     return bool(tok)
 
@@ -276,7 +277,9 @@ def build_upstox_rest_headers(
         raise ContractError("[UPSTOX] Missing access_token for authenticated Upstox API call")
 
     clean_tok = normalize_bearer_token(tok, field_name="Authorization")
-    clean_ver = validate_no_control_chars(str(api_version).strip() or "2.0", field_name="Api-Version")
+    clean_ver = validate_no_control_chars(
+        str(api_version).strip() or "2.0", field_name="Api-Version"
+    )
 
     headers: dict[str, str] = {
         "Authorization": f"Bearer {clean_tok}",
@@ -340,7 +343,8 @@ def extract_auth_code_from_redirect(
         got_state = str(got_states[0]).strip() if got_states else ""
         if got_state != expected_state:
             raise ContractError(
-                f"[UPSTOX] OAuth callback state mismatch (expected {expected_state!r}, got {got_state!r})"
+                f"[UPSTOX] OAuth callback state mismatch: "
+                f"expected {expected_state!r}, got {got_state!r}"
             )
     codes = qs.get("code") or []
     code = str(codes[0]).strip() if codes else ""
@@ -355,7 +359,7 @@ def build_upstox_oauth_token_form(
     code: str,
     redirect_uri: str | None = None,
 ) -> dict[str, str]:
-    """Build Step-2 `application/x-www-form-urlencoded` body for `POST /v2/login/authorization/token`."""
+    """Build `application/x-www-form-urlencoded` body for `POST /v2/login/authorization/token`."""
     clean_code = validate_no_control_chars(str(code or "").strip(), field_name="code")
     client_id = validate_no_control_chars(
         str(binding.api_key or "").strip(), field_name="client_id"

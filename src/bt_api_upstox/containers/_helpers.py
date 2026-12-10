@@ -185,7 +185,7 @@ def extract_upstox_quote_item(
 ) -> tuple[str | None, Mapping[str, Any]]:
     """Extract `(canonical_instrument_key, quote_item)` from `/market-quote/{quotes,ltp,ohlc}`.
 
-    Handles Upstox's colon-keyed `data` map (`{"NSE_EQ:NHPC": {"instrument_token": "NSE_EQ|INE848E01016", ...}}`)
+    Handles Upstox's colon-keyed `data` map (`{"NSE_EQ:NHPC": {"instrument_token": ...}}`)
     by matching inner `instrument_token` / `instrument_key` first, then outer dict keys.
     """
     if not isinstance(raw, Mapping):
@@ -206,7 +206,7 @@ def extract_upstox_quote_item(
         direct = data.get(want_canon)
         if isinstance(direct, Mapping):
             return want_canon, direct
-        for _outer_k, item_val in data.items():
+        for item_val in data.values():
             if not isinstance(item_val, Mapping):
                 continue
             inner_tok = str(

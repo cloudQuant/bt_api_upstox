@@ -1,4 +1,4 @@
-"""Frozen-safe Upstox v2/v3 Market Depth (`GET /market-quote/quotes` & Protobuf WS D5/D30) container."""
+"""Frozen-safe Upstox v2/v3 Market Depth (`/market-quote/quotes` & Protobuf WS D5/D30) container."""
 
 from __future__ import annotations
 
@@ -81,9 +81,7 @@ class UpstoxOrderBookData(OrderBookData):
         self.has_been_init_data = False
 
     def _extract_depth_dict(self) -> tuple[str | None, Mapping[str, Any]]:
-        resolved_sym, item = extract_upstox_quote_item(
-            self.order_book_data, self.symbol_name or ""
-        )
+        resolved_sym, item = extract_upstox_quote_item(self.order_book_data, self.symbol_name or "")
         if isinstance(item.get("depth"), Mapping):
             return resolved_sym, item["depth"]
         if "buy" in item or "sell" in item:

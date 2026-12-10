@@ -610,7 +610,7 @@ class UpstoxDirectWriteProvider:
             )
         if not self._feed.has_credentials(for_write=True):
             raise WriteAdmissionDeniedError(
-                f"[{self.route}] Missing, expired, or read-only Analytics Upstox token for {operation!r}"
+                f"[{self.route}] Missing, expired, or read-only Analytics token for {operation!r}"
             )
         if operation in {"cancel_all", "cancel_all_orders"}:
             raise CapabilityNotSupportedError(

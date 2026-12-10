@@ -1,4 +1,4 @@
-"""Environment profiles, host isolation, UAT/test gating, and v1->v2 URL checks for Upstox API v2."""
+"""Environment profiles, host isolation, UAT gating, and v1->v2 URL checks for Upstox API v2."""
 
 from __future__ import annotations
 

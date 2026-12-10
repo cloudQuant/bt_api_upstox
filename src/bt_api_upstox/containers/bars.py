@@ -72,8 +72,9 @@ def _extract_candle_rows(raw: Any) -> list[dict[str, Any]]:
     if not isinstance(raw, Mapping):
         raise MalformedPayloadError("[UPSTOX] Historical candle payload must be a JSON object/list")
 
-    data = raw.get("data") if isinstance(raw.get("data"), Mapping) else raw
-    if isinstance(data, Mapping) and "candles" in data:
+    data_cand = raw.get("data")
+    data: Mapping[str, Any] = data_cand if isinstance(data_cand, Mapping) else raw
+    if "candles" in data:
         candles = data.get("candles")
         if not isinstance(candles, list):
             raise MalformedPayloadError("[UPSTOX] data.candles must be a JSON array")
@@ -172,7 +173,7 @@ def project_upstox_bar_snapshots(
     timeframe: str,
     limit: int | None = None,
 ) -> tuple[BarSnapshot, ...]:
-    """Project Upstox `data.candles` response directly into chronologically ordered `BarSnapshot`s."""
+    """Project Upstox `data.candles` response into chronologically ordered `BarSnapshot`s."""
     decoded = (
         decode_upstox_json(payload, container_name="BarSnapshot")
         if isinstance(payload, str | bytes)
