@@ -2,9 +2,12 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, dev]
   pull_request:
-    branches: [main, master]
+    branches: [main, master, dev]
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -13,10 +16,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11"]
+        python-version: ["3.11", "3.12", "3.13"]
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -25,18 +30,26 @@ jobs:
 
       - name: Install base dependencies
         run: |
-          pip install "bt_api_base>=0.15,<1.0"
+          python -m pip install --upgrade pip
+          pip install "bt_api_base>=1.0.0,<2.0.0"
 
-      - name: Install package and test tools
+      - name: Install package and quality gate tools
         run: |
           pip install -e .
-          pip install pytest pytest-asyncio ruff build
+          pip install pytest mypy ruff build twine
 
-      - name: Ruff
-        run: ruff check bt_api_upstox tests
+      - name: Ruff lint & format check
+        run: |
+          ruff check src tests
+          ruff format --check src tests
 
-      - name: Pytest
-        run: python -m pytest tests -q --tb=short
+      - name: Strict Mypy type check
+        run: mypy --config-file pyproject.toml src/bt_api_upstox tests
 
-      - name: Build package
-        run: python -m build
+      - name: Pytest (offline L1/L0 + ResourceWarning enforcement)
+        run: python -m pytest -W error::ResourceWarning tests -q --tb=short
+
+      - name: Build and check distribution metadata
+        run: |
+          python -m build
+          twine check dist/*

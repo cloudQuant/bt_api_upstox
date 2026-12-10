@@ -1156,3 +1156,34 @@ def test_bhs09_history_provider_symbol_duration_guards_and_same_day_intraday_mer
         assert page.bars[0].close_time_utc == "2026-11-13T03:50:00Z"
         assert page.bars[0].close == "12.9"
         assert any("/v3/historical-candle/intraday/" in p for p in seen_paths)
+
+
+def test_bhs10_env_var_isolation_gitignore_and_ci_release_supply_chain_hardening() -> None:
+    import os
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent
+
+    # 1. Ambient `UPSTOX_*` environment variables are scrubbed by autouse fixture
+    assert not [k for k in os.environ if k.upper().startswith("UPSTOX_")]
+
+    # 2. `.gitignore` excludes `.mypy_cache/` and coverage files
+    gitignore_text = (repo_root / ".gitignore").read_text(encoding="utf-8")
+    assert ".mypy_cache/" in gitignore_text
+    assert ".coverage" in gitignore_text
+
+    # 3. `ci.yml` targets `bt_api_base>=1.0.0,<2.0.0`, `src tests`, strict mypy & least privilege
+    ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "bt_api_base>=1.0.0,<2.0.0" in ci_text
+    assert "bt_api_base>=0.15" not in ci_text
+    assert "ruff check src tests" in ci_text
+    assert "mypy --config-file pyproject.toml src/bt_api_upstox tests" in ci_text
+    assert "-W error::ResourceWarning" in ci_text
+    assert "persist-credentials: false" in ci_text
+    assert "contents: read" in ci_text
+
+    # 4. `release.yml` isolates build job & uses pure OIDC Trusted Publishing without static token
+    rel_text = (repo_root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "persist-credentials: false" in rel_text
+    assert "id-token: write" in rel_text
+    assert "PYPI_API_TOKEN" not in rel_text
