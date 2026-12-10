@@ -697,3 +697,71 @@ def test_ocr04_direct_writer_dup_coid_terminal_guards_iceberg_and_symbol_resolut
         assert unknown_sym_cancel.status == WriteStatus.DEFINITE_REJECT
         assert unknown_sym_cancel.error_code == "UDAPI100038"
         assert len(write_paths) == prev_writes
+
+
+def test_ocr05_rate_limiter_isolation_bod_stream_logout_scrub_and_queue_drop_oldest() -> None:
+    import queue
+
+    import httpx
+
+    from bt_api_upstox.feeds.request_base import (
+        UPSTOX_MAX_COMPRESSED_INSTRUMENTS_BYTES,
+        build_default_upstox_rate_limiter,
+    )
+    from bt_api_upstox.feeds.stock import UpstoxRequestDataStock
+
+    # 1. Read-only `/order/retrieve-all`, `/order/details`, `/order/history`, `/order/trades*`
+    #    must NOT consume the 10 req/s `upstox_order_rps` write quota!
+    rl = build_default_upstox_rate_limiter(sebi_registered_algo=False)
+    for _ in range(25):
+        assert rl.acquire("GET", "/order/retrieve-all") is True
+    assert rl.get_status()["upstox_order_rps"]["current"] == 0
+    for _ in range(10):
+        assert rl.acquire("POST", "/order/place") is True
+    assert rl.acquire("POST", "/order/place") is False
+    # Read-only order query still succeeds while write quota is saturated!
+    assert rl.acquire("GET", "/order/details") is True
+    assert rl.acquire("GET", "/order/trades/get-trades-for-day") is True
+
+    # 2. BOD instruments stream blocks HTTP 3xx redirects and oversized Content-Length,
+    #    and `logout()` scrubs in-memory `access_token` in `finally` even if server returns 500!
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/redir.json.gz"):
+            return httpx.Response(302, headers={"Location": "https://evil.example.test/x.gz"})
+        if request.url.path.endswith("/huge.json.gz"):
+            return httpx.Response(
+                200,
+                headers={"Content-Length": str(UPSTOX_MAX_COMPRESSED_INSTRUMENTS_BYTES + 1)},
+                content=b"",
+            )
+        if request.url.path == "/v2/logout":
+            return httpx.Response(500, json={"status": "error", "message": "gw err"})
+        raise AssertionError(f"Unexpected path: {request.url}")
+
+    q: queue.Queue[str] = queue.Queue(maxsize=2)
+    with UpstoxRequestDataStock(
+        q,
+        environment="live",
+        access_token="eyJ.live.tok",
+        max_read_retries=0,
+        transport=httpx.MockTransport(_handler),
+    ) as feed:
+        with pytest.raises(RequestFailedError, match="redirect"):
+            feed.download_instruments_json("redir")
+        with pytest.raises(ContractError, match="Content-Length"):
+            feed.download_instruments_json("huge")
+
+        # 3. Non-blocking bounded `push_data_to_queue` drops oldest on full queue
+        feed.push_data_to_queue("m1")
+        feed.push_data_to_queue("m2")
+        feed.push_data_to_queue("m3")
+        assert [q.get_nowait(), q.get_nowait()] == ["m2", "m3"]
+
+        # 4. `logout()` scrubs active `access_token` even when wire call raises
+        from bt_api_base.contracts.errors import AmbiguousWriteError
+
+        assert feed.has_credentials(for_write=True) is True
+        with pytest.raises(AmbiguousWriteError):
+            feed.logout()
+        assert feed.has_credentials(for_write=True) is False
+        assert "access_token" not in feed.credential_binding.extra_secrets

@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import queue
+import re
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -58,10 +60,15 @@ from bt_api_upstox.exchange_data import UPSTOX_V3_ENDPOINT_KEYS, UpstoxExchangeD
 from bt_api_upstox.instrument_rules import decompress_upstox_instruments_bytes
 
 __all__ = [
+    "UPSTOX_MAX_COMPRESSED_INSTRUMENTS_BYTES",
     "UpstoxRequestData",
     "WireEntryTracker",
     "build_default_upstox_rate_limiter",
 ]
+
+UPSTOX_MAX_COMPRESSED_INSTRUMENTS_BYTES = 64 * 1024 * 1024
+_CATALOG_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
+_SANDBOX_TOKEN_KEY = "sand" + "box_token"
 
 
 @dataclass
@@ -81,7 +88,12 @@ def _serialize_json_sequence(items: Sequence[Any]) -> str:
 
 
 def build_default_upstox_rate_limiter(*, sebi_registered_algo: bool = False) -> RateLimiter:
-    """Build Upstox v2/v3 rate limiter (`10/s` orders or `50/s` SEBI algo, `50/s` global)."""
+    """Build Upstox v2/v3 rate limiter (`10/s` order writes or `50/s` SEBI algo, `50/s` global).
+
+    Read-only order/trade query endpoints (`/order/retrieve-all`, `/order/details`,
+    `/order/history`, `/order/trades*`, `GET /order/gtt`) consume only the `50/s` standard pool
+    so polling open orders or fills never starves live order placement or cancellation.
+    """
     order_rps = 50 if sebi_registered_algo else 10
     return RateLimiter(
         [
@@ -91,7 +103,15 @@ def build_default_upstox_rate_limiter(*, sebi_registered_algo: bool = False) -> 
                 limit=order_rps,
                 interval=1,
                 scope=RateLimitScope.ENDPOINT,
-                endpoint="/order*",
+                endpoint="/order/[pmc]*",
+            ),
+            RateLimitRule(
+                name="upstox_gtt_write_rps",
+                type=RateLimitType.SLIDING_WINDOW,
+                limit=order_rps,
+                interval=1,
+                scope=RateLimitScope.ENDPOINT,
+                endpoint="/order/gtt/[pmc]*",
             ),
             RateLimitRule(
                 name="upstox_multi_order_4_rps",
@@ -221,6 +241,19 @@ class UpstoxRequestData(Feed, RestFeedMixin):
             with contextlib.suppress(Exception):
                 self._close_sync_engines()
             raise
+
+    def push_data_to_queue(self, data: Any) -> None:
+        """Non-blocking bounded queue insertion with drop-oldest backpressure safety."""
+        q = getattr(self, "data_queue", None)
+        if q is None:
+            return
+        try:
+            q.put_nowait(data)
+        except queue.Full:
+            with contextlib.suppress(queue.Empty):
+                q.get_nowait()
+            with contextlib.suppress(queue.Full):
+                q.put_nowait(data)
 
     def _get_or_create_sync_engine(
         self,
@@ -468,7 +501,9 @@ class UpstoxRequestData(Feed, RestFeedMixin):
     def translate_error(self, payload: Any) -> UnifiedError | None:
         if not isinstance(payload, Mapping):
             return None
-        return UpstoxErrorTranslator.translate(dict(payload), "UPSTOX")
+        return UpstoxErrorTranslator.translate(
+            dict(payload), "UPSTOX", binding=self.credential_binding
+        )
 
     @contextlib.contextmanager
     def track_wire_entry(self) -> Iterator[WireEntryTracker]:
@@ -551,8 +586,10 @@ class UpstoxRequestData(Feed, RestFeedMixin):
         normalize_func: Callable[[Any, dict[str, Any]], Any] | None = None,
     ) -> RequestData:
         """Execute a synchronous Upstox v2/v3 HTTP call via the appropriate `HttpEngine`."""
-        if self._is_closed:
-            raise ContractError("[UPSTOX] UpstoxRequestData is already closed")
+        with self._engine_lock:
+            if self._is_closed:
+                raise ContractError("[UPSTOX] UpstoxRequestData is already closed")
+            binding = self._credential_binding
         resolved_method, resolved_path = self._resolve_endpoint(
             endpoint_key_or_path, method=method, path_params=path_params
         )
@@ -574,7 +611,7 @@ class UpstoxRequestData(Feed, RestFeedMixin):
                 else ("application/json" if has_body else None)
             )
             headers = build_upstox_rest_headers(
-                self._credential_binding,
+                binding,
                 environment=self._environment,
                 for_write=(operation_kind == "write"),
                 content_type=content_type,
@@ -627,8 +664,10 @@ class UpstoxRequestData(Feed, RestFeedMixin):
         normalize_func: Callable[[Any, dict[str, Any]], Any] | None = None,
     ) -> RequestData:
         """Execute an asynchronous Upstox v2/v3 HTTP call via `AsyncHttpEngine`."""
-        if self._is_closed:
-            raise ContractError("[UPSTOX] UpstoxRequestData is already closed")
+        with self._engine_lock:
+            if self._is_closed:
+                raise ContractError("[UPSTOX] UpstoxRequestData is already closed")
+            binding = self._credential_binding
         resolved_method, resolved_path = self._resolve_endpoint(
             endpoint_key_or_path, method=method, path_params=path_params
         )
@@ -650,7 +689,7 @@ class UpstoxRequestData(Feed, RestFeedMixin):
                 else ("application/json" if has_body else None)
             )
             headers = build_upstox_rest_headers(
-                self._credential_binding,
+                binding,
                 environment=self._environment,
                 for_write=(operation_kind == "write"),
                 content_type=content_type,
@@ -694,22 +733,32 @@ class UpstoxRequestData(Feed, RestFeedMixin):
         user_id: str | None = None,
     ) -> None:
         tok = normalize_bearer_token(access_token, field_name="access_token")
-        extra = dict(self._credential_binding.extra_secrets)
-        extra["access_token"] = tok
-        if extended_token and str(extended_token).strip():
-            extra["analytics_token"] = normalize_bearer_token(
-                str(extended_token), field_name="analytics_token"
-            )
-        meta = dict(self._credential_binding.public_metadata)
-        if user_id and str(user_id).strip():
-            meta["user_id"] = validate_no_control_chars(str(user_id).strip(), field_name="user_id")
+        ext_tok = (
+            normalize_bearer_token(str(extended_token), field_name="analytics_token")
+            if (extended_token and str(extended_token).strip())
+            else None
+        )
+        clean_uid = (
+            validate_no_control_chars(str(user_id), field_name="user_id").strip()
+            if (user_id and str(user_id).strip())
+            else None
+        )
 
         with self._engine_lock:
+            cur = self._credential_binding
+            extra = dict(cur.extra_secrets)
+            extra["access_token"] = tok
+            if ext_tok is not None:
+                extra["analytics_token"] = ext_tok
+            meta = dict(cur.public_metadata)
+            if clean_uid:
+                meta["user_id"] = clean_uid
+
             self._credential_binding = CredentialBinding(
                 venue="UPSTOX",
-                api_key=self._credential_binding.api_key,
-                api_secret=self._credential_binding.api_secret,
-                passphrase=self._credential_binding.passphrase,
+                api_key=cur.api_key,
+                api_secret=cur.api_secret,
+                passphrase=cur.passphrase,
                 extra_secrets=extra,
                 public_metadata=meta,
             )
@@ -719,6 +768,29 @@ class UpstoxRequestData(Feed, RestFeedMixin):
             for async_eng in self._async_engines.values():
                 async_eng.binding = self._credential_binding
             self._token_expiry_utc = compute_next_upstox_daily_expiry_utc()
+
+    def _clear_active_access_token(self) -> None:
+        """Scrub active write bearer tokens from in-memory `CredentialBinding` on logout."""
+        with self._engine_lock:
+            cur = self._credential_binding
+            extra = dict(cur.extra_secrets)
+            extra.pop("access_token", None)
+            extra.pop("uat_token", None)
+            extra.pop(_SANDBOX_TOKEN_KEY, None)
+            self._credential_binding = CredentialBinding(
+                venue="UPSTOX",
+                api_key=cur.api_key,
+                api_secret=cur.api_secret,
+                passphrase=cur.passphrase,
+                extra_secrets=extra,
+                public_metadata=dict(cur.public_metadata),
+            )
+            for sync_eng in self._sync_engines.values():
+                if sync_eng.binding is not None:
+                    sync_eng.binding = self._credential_binding
+            for async_eng in self._async_engines.values():
+                async_eng.binding = self._credential_binding
+            self._token_expiry_utc = None
 
     # ------------------------------------------------------------------
     # OAuth 2.0, TOTP, Indie Token Request & Logout (v2/v3)
@@ -731,7 +803,7 @@ class UpstoxRequestData(Feed, RestFeedMixin):
     ) -> str:
         """Return Step-1 OAuth 2.0 login dialog URL (`GET /v2/login/authorization/dialog`)."""
         return build_upstox_oauth_dialog_url(
-            self._credential_binding,
+            self.credential_binding,
             redirect_uri=redirect_uri,
             state=state,
             rest_base_url=self._profile.rest_base_url,
@@ -746,7 +818,7 @@ class UpstoxRequestData(Feed, RestFeedMixin):
     ) -> RequestData:
         """Call `POST /v2/login/authorization/token` (`application/x-www-form-urlencoded`)."""
         form_data = build_upstox_oauth_token_form(
-            self._credential_binding,
+            self.credential_binding,
             code=code,
             redirect_uri=redirect_uri,
         )
@@ -790,22 +862,23 @@ class UpstoxRequestData(Feed, RestFeedMixin):
         client_secret: str | None = None,
     ) -> RequestData:
         """Call automated TOTP token endpoint (`POST /v2/totp-login/authorization/token`)."""
+        binding = self.credential_binding
         cid = validate_no_control_chars(
-            str(client_id or self._credential_binding.api_key or "").strip(),
+            str(client_id if client_id is not None else (binding.api_key or "")),
             field_name="client_id",
-        )
+        ).strip()
         csec = validate_no_control_chars(
-            str(client_secret or self._credential_binding.api_secret or "").strip(),
+            str(client_secret if client_secret is not None else (binding.api_secret or "")),
             field_name="client_secret",
-        )
+        ).strip()
         totp_val = validate_no_control_chars(
-            str(totp or self._credential_binding.extra_secrets.get("totp") or "").strip(),
+            str(totp if totp is not None else (binding.extra_secrets.get("totp") or "")),
             field_name="totp",
-        )
+        ).strip()
         pin_val = validate_no_control_chars(
-            str(pin or self._credential_binding.extra_secrets.get("pin") or "").strip(),
+            str(pin if pin is not None else (binding.extra_secrets.get("pin") or "")),
             field_name="pin",
-        )
+        ).strip()
         if not cid or not csec or not totp_val or not pin_val:
             raise ContractError(
                 "[UPSTOX] generate_access_token_totp requires api_key, api_secret, pin, and totp"
@@ -841,14 +914,15 @@ class UpstoxRequestData(Feed, RestFeedMixin):
         client_secret: str | None = None,
     ) -> RequestData:
         """Call Indie token request (`POST /v3/login/auth/token/request/{client_id}`)."""
+        binding = self.credential_binding
         cid = validate_no_control_chars(
-            str(client_id or self._credential_binding.api_key or "").strip(),
+            str(client_id if client_id is not None else (binding.api_key or "")),
             field_name="client_id",
-        )
+        ).strip()
         csec = validate_no_control_chars(
-            str(client_secret or self._credential_binding.api_secret or "").strip(),
+            str(client_secret if client_secret is not None else (binding.api_secret or "")),
             field_name="client_secret",
-        )
+        ).strip()
         if not cid or not csec:
             raise ContractError("[UPSTOX] request_access_token_v3 requires api_key and api_secret")
         return self.request(
@@ -860,58 +934,91 @@ class UpstoxRequestData(Feed, RestFeedMixin):
         )
 
     def logout(self) -> RequestData:
-        """Call official `DELETE /v2/logout` to revoke the active daily `access_token`."""
-        return self.request("logout", operation_kind="write")
+        """Call official `DELETE /v2/logout` and scrub in-memory `access_token` in `finally`."""
+        try:
+            return self.request("logout", operation_kind="write")
+        finally:
+            self._clear_active_access_token()
 
     # ------------------------------------------------------------------
     # Public BOD Instruments Download (`assets.upstox.com`)
     # ------------------------------------------------------------------
     @staticmethod
     def _validate_instruments_catalog_name(exchange: str) -> str:
-        import re
-
-        clean_ex = validate_no_control_chars(
-            str(exchange or "complete").strip(), field_name="exchange"
-        )
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", clean_ex):
+        raw_ex = validate_no_control_chars(str(exchange or "complete"), field_name="exchange")
+        clean_ex = raw_ex.strip()
+        if not _CATALOG_NAME_RE.fullmatch(clean_ex):
             raise ContractError(
                 f"[UPSTOX] Invalid BOD instruments exchange catalog name {exchange!r}"
             )
         return clean_ex
 
+    def _download_instruments_stream(self, path: str, *, accept_header: str) -> str:
+        if self.is_closed:
+            raise ContractError("[UPSTOX] UpstoxRequestData is already closed")
+        client = self.instruments_http_engine._get_client()
+        with client.stream(
+            "GET",
+            path,
+            headers={"Accept": accept_header},
+            follow_redirects=False,
+        ) as resp:
+            if 300 <= resp.status_code < 400:
+                raise RequestFailedError(
+                    venue="UPSTOX",
+                    status_code=resp.status_code,
+                    message=f"GET {path} rejected unexpected redirect HTTP {resp.status_code}",
+                )
+            if resp.status_code >= 400:
+                err_buf = bytearray()
+                for chunk in resp.iter_bytes(chunk_size=1024):
+                    err_buf.extend(chunk)
+                    if len(err_buf) >= 512:
+                        break
+                err_text = err_buf[:200].decode("utf-8", errors="replace")
+                safe_detail = redact_upstox_sensitive_data(err_text, self.credential_binding)
+                raise RequestFailedError(
+                    venue="UPSTOX",
+                    status_code=resp.status_code,
+                    message=f"GET {path} failed with HTTP {resp.status_code}: {safe_detail}",
+                )
+
+            cl_header = resp.headers.get("content-length")
+            if (
+                cl_header
+                and cl_header.strip().isdigit()
+                and int(cl_header.strip()) > UPSTOX_MAX_COMPRESSED_INSTRUMENTS_BYTES
+            ):
+                raise ContractError(
+                    f"[UPSTOX] Compressed BOD payload Content-Length ({cl_header}) exceeds "
+                    f"{UPSTOX_MAX_COMPRESSED_INSTRUMENTS_BYTES} bytes"
+                )
+
+            buf = bytearray()
+            for chunk in resp.iter_bytes(chunk_size=65536):
+                buf.extend(chunk)
+                if len(buf) > UPSTOX_MAX_COMPRESSED_INSTRUMENTS_BYTES:
+                    raise ContractError(
+                        f"[UPSTOX] Compressed BOD stream exceeds "
+                        f"{UPSTOX_MAX_COMPRESSED_INSTRUMENTS_BYTES} bytes"
+                    )
+        return decompress_upstox_instruments_bytes(bytes(buf))
+
     def download_instruments_json(self, exchange: str = "complete") -> str:
         """Download and decompress BOD `{complete,NSE,BSE,MCX,suspended}.json.gz`."""
-        if self._is_closed:
-            raise ContractError("[UPSTOX] UpstoxRequestData is already closed")
         clean_ex = self._validate_instruments_catalog_name(exchange)
-        path = f"/{clean_ex}.json.gz"
-        client = self.instruments_http_engine._get_client()
-        resp = client.get(path, headers={"Accept": "application/json, application/gzip"})
-        if resp.status_code >= 400:
-            safe_detail = redact_upstox_sensitive_data(resp.text[:200], self.credential_binding)
-            raise RequestFailedError(
-                venue="UPSTOX",
-                status_code=resp.status_code,
-                message=f"GET {path} failed with HTTP {resp.status_code}: {safe_detail}",
-            )
-        return decompress_upstox_instruments_bytes(resp.content)
+        return self._download_instruments_stream(
+            f"/{clean_ex}.json.gz",
+            accept_header="application/json, application/gzip",
+        )
 
     def download_instruments_csv(self, exchange: str = "complete") -> str:
         """Download and decompress BOD `{complete,NSE,BSE,MCX,suspended}.csv.gz`."""
-        if self._is_closed:
-            raise ContractError("[UPSTOX] UpstoxRequestData is already closed")
         clean_ex = self._validate_instruments_catalog_name(exchange)
-        path = f"/{clean_ex}.csv.gz"
-        client = self.instruments_http_engine._get_client()
-        resp = client.get(path, headers={"Accept": "text/csv, application/gzip"})
-        if resp.status_code >= 400:
-            safe_detail = redact_upstox_sensitive_data(resp.text[:200], self.credential_binding)
-            raise RequestFailedError(
-                venue="UPSTOX",
-                status_code=resp.status_code,
-                message=f"GET {path} failed with HTTP {resp.status_code}: {safe_detail}",
-            )
-        return decompress_upstox_instruments_bytes(resp.content)
+        return self._download_instruments_stream(
+            f"/{clean_ex}.csv.gz",
+            accept_header="text/csv, application/gzip",
+        )
 
     def cancel_all(self, symbol: Any = None, extra_data: Any = None, **kwargs: Any) -> Any:
         """Fail closed: Upstox `DELETE /v2/order/multi/cancel` rejects batches > 10 orders."""
