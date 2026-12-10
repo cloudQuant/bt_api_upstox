@@ -765,3 +765,94 @@ def test_ocr05_rate_limiter_isolation_bod_stream_logout_scrub_and_queue_drop_old
             feed.logout()
         assert feed.has_credentials(for_write=True) is False
         assert "access_token" not in feed.credential_binding.extra_secrets
+
+
+def test_ocr06_container_freeze_orderbook_list_getters_reverse_history_and_bar_invariants() -> None:
+    import httpx
+    from bt_api_base.contracts.errors import MalformedPayloadError
+
+    from bt_api_upstox.containers.bars import UPSTOX_MAX_CANDLE_ROWS, UpstoxBarData
+    from bt_api_upstox.containers.orders import extract_upstox_order_row
+    from bt_api_upstox.feeds.stock import UpstoxRequestDataStock
+    from tests.conftest import load_golden
+
+    # 1. Reverse-chronological `/v2/order/history` MUST pick terminal `"complete"` row!
+    rev_history = {
+        "status": "success",
+        "data": [
+            {
+                "order_id": "240108010445130",
+                "status": "complete",
+                "quantity": 100,
+                "filled_quantity": 100,
+                "average_price": 12.91,
+                "order_timestamp": "2026-11-13 09:20:06",
+            },
+            {
+                "order_id": "240108010445130",
+                "status": "open",
+                "quantity": 100,
+                "filled_quantity": 0,
+                "average_price": 0.0,
+                "order_timestamp": "2026-11-13 09:20:05",
+            },
+            {
+                "order_id": "240108010445130",
+                "status": "put order req received",
+                "quantity": 100,
+                "filled_quantity": 0,
+                "average_price": 0.0,
+                "order_timestamp": "2026-11-13 09:20:04",
+            },
+        ],
+    }
+    picked = extract_upstox_order_row(rev_history, target_order_id="240108010445130")
+    assert picked["status"] == "complete"
+    assert (
+        extract_upstox_order_row(load_golden("order_details.json"), target_order_id="WRONG") == {}
+    )
+
+    # 2. Published containers are frozen AND orderbook getters return `list` copies
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v2/market-quote/quotes":
+            return httpx.Response(200, json=load_golden("full_market_quote.json"))
+        if request.url.path.startswith("/v2/historical-candle/"):
+            return httpx.Response(200, json=load_golden("historical_daily.json"))
+        raise AssertionError(f"Unexpected path: {request.url}")
+
+    with UpstoxRequestDataStock(
+        environment="live",
+        access_token="eyJ.live.tok",
+        transport=httpx.MockTransport(_handler),
+    ) as feed:
+        depth = feed.get_depth("NSE_EQ|INE669E01016").get_data()[0]
+        assert depth._frozen is True
+        with pytest.raises((AttributeError, TypeError)):
+            depth.symbol_name = "MUTATED"
+        bids_px = depth.get_bid_price_list()
+        asks_px = depth.get_ask_price_list()
+        assert isinstance(bids_px, list) and isinstance(asks_px, list)
+        bids_px.append(999.0)
+        assert 999.0 not in (depth.get_bid_price_list() or [])
+
+        bars = feed.get_kline(
+            "NSE_EQ|INE669E01016",
+            "1d",
+            from_date="2026-11-01",
+            to_date="2026-11-13",
+        ).get_data()
+        assert all(b._frozen is True for b in bars)
+
+    # 3. `UpstoxBarData` enforces OHLC invariants and `100,000` candle row ceiling
+    with pytest.raises(MalformedPayloadError, match="OHLC"):
+        UpstoxBarData(
+            {"candles": [["2026-11-13T00:00:00+05:30", 100.0, 95.0, 98.0, 99.0, 1000, 0]]},
+            symbol_name="NSE_EQ|INE669E01016",
+            has_been_json_encoded=True,
+        ).init_data()
+    with pytest.raises(MalformedPayloadError, match="exceeds"):
+        UpstoxBarData(
+            {"candles": [[]] * (UPSTOX_MAX_CANDLE_ROWS + 1)},
+            symbol_name="NSE_EQ|INE669E01016",
+            has_been_json_encoded=True,
+        ).init_data()

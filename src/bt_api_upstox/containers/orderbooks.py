@@ -116,6 +116,36 @@ class UpstoxOrderBookData(OrderBookData):
         self.has_been_init_data = True
         return self
 
+    def get_bid_price_list(self) -> list[float] | None:
+        if not self.has_been_init_data:
+            self.init_data()
+        return list(self.bid_price_list) if self.bid_price_list is not None else None
+
+    def get_ask_price_list(self) -> list[float] | None:
+        if not self.has_been_init_data:
+            self.init_data()
+        return list(self.ask_price_list) if self.ask_price_list is not None else None
+
+    def get_bid_volume_list(self) -> list[float] | None:
+        if not self.has_been_init_data:
+            self.init_data()
+        return list(self.bid_volume_list) if self.bid_volume_list is not None else None
+
+    def get_ask_volume_list(self) -> list[float] | None:
+        if not self.has_been_init_data:
+            self.init_data()
+        return list(self.ask_volume_list) if self.ask_volume_list is not None else None
+
+    def get_bid_trade_nums(self) -> list[int] | None:
+        if not self.has_been_init_data:
+            self.init_data()
+        return list(self.bid_trade_nums) if self.bid_trade_nums is not None else None
+
+    def get_ask_trade_nums(self) -> list[int] | None:
+        if not self.has_been_init_data:
+            self.init_data()
+        return list(self.ask_trade_nums) if self.ask_trade_nums is not None else None
+
     def extract_decimal_levels(
         self,
     ) -> tuple[tuple[tuple[Decimal, Decimal], ...], tuple[tuple[Decimal, Decimal], ...]]:

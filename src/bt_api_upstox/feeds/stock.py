@@ -105,6 +105,10 @@ def _extract_rows_list(raw: Any) -> list[Mapping[str, Any]]:
 
 
 def _norm_result(items: list[Any], raw: Any) -> tuple[list[Any], bool]:
+    for item in items:
+        freeze_fn = getattr(item, "freeze", None)
+        if callable(freeze_fn):
+            freeze_fn()
     return items, not is_upstox_payload_error(raw)
 
 
@@ -1238,8 +1242,9 @@ class UpstoxRequestDataStock(UpstoxRequestData):
             target_instrument_key=instrument_key,
             target_segment=segment,
         )
-        symbols = [
-            UpstoxSymbolData(
+        symbols: list[UpstoxSymbolData] = []
+        for sp in specs:
+            sym_item = UpstoxSymbolData(
                 {
                     "instrument_key": sp.instrument_id.canonical_symbol,
                     "trading_symbol": sp.instrument_id.base_ccy or "",
@@ -1251,8 +1256,8 @@ class UpstoxRequestDataStock(UpstoxRequestData):
                 asset_type=self.asset_type,
                 tick_in_paisa=False,
             ).init_data()
-            for sp in specs
-        ]
+            sym_item.freeze()
+            symbols.append(sym_item)
         return RequestData(
             symbols,
             {

@@ -42,10 +42,13 @@ from bt_api_upstox.normalization import (
 )
 
 __all__ = [
+    "UPSTOX_MAX_CANDLE_ROWS",
     "UpstoxBarData",
     "expand_upstox_historical_bars",
     "project_upstox_bar_snapshots",
 ]
+
+UPSTOX_MAX_CANDLE_ROWS = 100_000
 
 
 def _resolve_bar_duration_seconds(timeframe: str) -> int:
@@ -95,6 +98,10 @@ def _extract_candle_rows(raw: Any) -> list[dict[str, Any]]:
     if isinstance(raw, list | tuple):
         if raw and not isinstance(raw[0], list | tuple | Mapping):
             return [_candle_array_to_dict(raw)]
+        if len(raw) > UPSTOX_MAX_CANDLE_ROWS:
+            raise MalformedPayloadError(
+                f"[UPSTOX] Candle row count ({len(raw)}) exceeds {UPSTOX_MAX_CANDLE_ROWS}"
+            )
         return [_candle_array_to_dict(c) for c in raw]
     if not isinstance(raw, Mapping):
         raise MalformedPayloadError("[UPSTOX] Historical candle payload must be a JSON object/list")
@@ -105,10 +112,40 @@ def _extract_candle_rows(raw: Any) -> list[dict[str, Any]]:
         candles = data.get("candles")
         if not isinstance(candles, list):
             raise MalformedPayloadError("[UPSTOX] data.candles must be a JSON array")
+        if len(candles) > UPSTOX_MAX_CANDLE_ROWS:
+            raise MalformedPayloadError(
+                f"[UPSTOX] data.candles length ({len(candles)}) exceeds {UPSTOX_MAX_CANDLE_ROWS}"
+            )
         return [_candle_array_to_dict(c) for c in candles]
     if "timestamp" in data and "open" in data:
         return [_candle_array_to_dict(data)]
     raise MalformedPayloadError("[UPSTOX] Missing 'candles' array in historical candle response")
+
+
+def _validate_candle_row_invariants(
+    row: Mapping[str, Any], *, symbol: str
+) -> tuple[datetime, Decimal, Decimal, Decimal, Decimal, Decimal]:
+    try:
+        open_dt = parse_upstox_timestamp_utc(row.get("timestamp"), strict=True).astimezone(UTC)
+        o_dec = to_decimal(row.get("open"), default=None)
+        h_dec = to_decimal(row.get("high"), default=None)
+        l_dec = to_decimal(row.get("low"), default=None)
+        c_dec = to_decimal(row.get("close"), default=None)
+        v_dec = to_decimal(row.get("volume"), "0")
+    except ContractError as exc:
+        raise MalformedPayloadError(
+            f"[UPSTOX] Corrupt candle timestamp or OHLC value on {symbol}: {exc}"
+        ) from exc
+
+    if l_dec <= Decimal("0") or h_dec < max(o_dec, c_dec, l_dec) or l_dec > min(o_dec, c_dec):
+        raise MalformedPayloadError(
+            f"[UPSTOX] Invalid OHLC bar invariant on {symbol} at {open_dt.isoformat()}"
+        )
+    if v_dec < Decimal("0"):
+        raise MalformedPayloadError(
+            f"[UPSTOX] Negative bar volume on {symbol} at {open_dt.isoformat()}"
+        )
+    return open_dt, o_dec, h_dec, l_dec, c_dec, v_dec
 
 
 class UpstoxBarData(BarData):
@@ -145,20 +182,28 @@ class UpstoxBarData(BarData):
 
         rows = _extract_candle_rows(self.bar_data)
         row = rows[self._bar_index] if 0 <= self._bar_index < len(rows) else {}
-        raw_ts = row.get("timestamp")
         ts_sec: float | None = None
-        if raw_ts is not None and not isinstance(raw_ts, bool):
-            ts_sec = parse_upstox_timestamp_utc(raw_ts).timestamp()
+        if row:
+            open_dt, o_dec, h_dec, l_dec, c_dec, v_dec = _validate_candle_row_invariants(
+                row, symbol=self.symbol_name or "UPSTOX"
+            )
+            ts_sec = open_dt.timestamp()
+            self.open_price = float(o_dec)
+            self.high_price = float(h_dec)
+            self.low_price = float(l_dec)
+            self.close_price = float(c_dec)
+            self.volume = float(v_dec)
+        else:
+            self.open_price = None
+            self.high_price = None
+            self.low_price = None
+            self.close_price = None
+            self.volume = None
 
         dur_sec = _resolve_bar_duration_seconds(self.timeframe)
         self.server_time = ts_sec
         self.open_time = ts_sec
         self.close_time = (ts_sec + float(dur_sec)) if ts_sec is not None else None
-        self.open_price = opt_decimal_float(row.get("open"))
-        self.high_price = opt_decimal_float(row.get("high"))
-        self.low_price = opt_decimal_float(row.get("low"))
-        self.close_price = opt_decimal_float(row.get("close"))
-        self.volume = opt_decimal_float(row.get("volume"))
         self.base_asset_volume = self.volume
         self.open_interest = opt_decimal_float(row.get("open_interest"))
         self.bar_status = True
@@ -173,24 +218,31 @@ def expand_upstox_historical_bars(
     timeframe: str = "1d",
     asset_type: str = "STK",
 ) -> list[UpstoxBarData]:
-    """Expand an Upstox `data.candles` response into chronologically sorted `UpstoxBarData`."""
+    """Expand Upstox `data.candles` into chronologically sorted frozen `UpstoxBarData`."""
     decoded = (
         decode_upstox_json(payload, container_name="UpstoxBarData")
         if isinstance(payload, str | bytes)
         else payload
     )
     rows = _extract_candle_rows(decoded)
-    rows.sort(key=lambda r: parse_upstox_timestamp_utc(r.get("timestamp")).timestamp())
-    return [
-        UpstoxBarData(
+    validated: list[tuple[float, dict[str, Any]]] = []
+    for row in rows:
+        open_dt, *_ = _validate_candle_row_invariants(row, symbol=symbol_name)
+        validated.append((open_dt.timestamp(), row))
+    validated.sort(key=lambda it: it[0])
+
+    out: list[UpstoxBarData] = []
+    for _ts, row in validated:
+        bar = UpstoxBarData(
             row,
             symbol_name=symbol_name,
             asset_type=asset_type,
             has_been_json_encoded=True,
             timeframe=timeframe,
         ).init_data()
-        for row in rows
-    ]
+        bar.freeze()
+        out.append(bar)
+    return out
 
 
 def project_upstox_bar_snapshots(
@@ -210,25 +262,9 @@ def project_upstox_bar_snapshots(
     rows = _extract_candle_rows(decoded)
     by_ts: dict[datetime, BarSnapshot] = {}
     for row in rows:
-        try:
-            open_dt = parse_upstox_timestamp_utc(row.get("timestamp"), strict=True).astimezone(UTC)
-        except ContractError as exc:
-            raise MalformedPayloadError(
-                f"[UPSTOX] Corrupt candle timestamp on {symbol}: {row.get('timestamp')!r}"
-            ) from exc
-        o_dec = to_decimal(row.get("open"), default=None)
-        h_dec = to_decimal(row.get("high"), default=None)
-        l_dec = to_decimal(row.get("low"), default=None)
-        c_dec = to_decimal(row.get("close"), default=None)
-        v_dec = to_decimal(row.get("volume"), "0")
-        if l_dec <= Decimal("0") or h_dec < max(o_dec, c_dec, l_dec) or l_dec > min(o_dec, c_dec):
-            raise MalformedPayloadError(
-                f"[UPSTOX] Invalid OHLC bar invariant on {symbol} at {open_dt.isoformat()}"
-            )
-        if v_dec < Decimal("0"):
-            raise MalformedPayloadError(
-                f"[UPSTOX] Negative bar volume on {symbol} at {open_dt.isoformat()}"
-            )
+        open_dt, o_dec, h_dec, l_dec, c_dec, v_dec = _validate_candle_row_invariants(
+            row, symbol=symbol
+        )
         by_ts[open_dt] = BarSnapshot(
             route=route,
             symbol=symbol,

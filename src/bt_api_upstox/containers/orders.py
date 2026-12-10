@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import contextlib
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from decimal import Decimal
 from typing import Any
 
 from bt_api_base._compat import Self
@@ -28,6 +29,7 @@ from bt_api_upstox.containers._helpers import (
     parse_epoch_seconds,
     snapshot_payload,
 )
+from bt_api_upstox.normalization import to_decimal
 from bt_api_upstox.symbol_codec import parse_upstox_symbol
 
 __all__ = [
@@ -64,6 +66,39 @@ _UPSTOX_CONTAINER_STATUS_MAP: dict[str, OrderStatus] = {
     "expired": OrderStatus.EXPIRED,
 }
 
+_TERMINAL_ORDER_STATUS_KEYS: frozenset[str] = frozenset(
+    {
+        "complete",
+        "completed",
+        "filled",
+        "traded",
+        "cancelled",
+        "canceled",
+        "cancelled after market order",
+        "rejected",
+        "expired",
+    }
+)
+
+_ORDER_STAGE_RANK: dict[str, int] = {
+    "put order req received": 0,
+    "after market order req received": 0,
+    "validation pending": 1,
+    "open pending": 1,
+    "submitted": 1,
+    "open": 2,
+    "trigger pending": 2,
+    "modify after market order req received": 3,
+    "modify validation pending": 3,
+    "modify pending": 3,
+    "modified": 3,
+    "not modified": 3,
+    "cancel pending": 3,
+    "not cancelled": 3,
+    "partial": 4,
+    "partially_filled": 4,
+}
+
 
 def map_upstox_container_order_status(
     raw_status: Any,
@@ -87,12 +122,38 @@ def map_upstox_container_order_status(
     return mapped
 
 
+def _order_row_authority_key(
+    idx: int, row: Mapping[str, Any]
+) -> tuple[int, Decimal, float, int, int]:
+    """Rank history rows for the same `order_id` regardless of ascending/descending array order."""
+    st = str(row.get("status") or "").strip().lower()
+    term_rank = 1 if st in _TERMINAL_ORDER_STATUS_KEYS else 0
+    filled_dec = to_decimal(row.get("filled_quantity", row.get("traded_quantity", "0")), "0")
+    ts_sec = (
+        parse_epoch_seconds(
+            row.get("exchange_timestamp")
+            or row.get("order_timestamp")
+            or row.get("exchange_time")
+            or row.get("time_in_micro")
+        )
+        or 0.0
+    )
+    stage_rank = 5 if term_rank else _ORDER_STAGE_RANK.get(st, 2)
+    return (term_rank, filled_dec, ts_sec, stage_rank, idx)
+
+
+def _select_most_authoritative_order_row(rows: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
+    best_idx = max(range(len(rows)), key=lambda i: _order_row_authority_key(i, rows[i]))
+    return rows[best_idx]
+
+
 def extract_upstox_order_row(
     raw: Any,
     *,
     target_order_id: str | None = None,
 ) -> Mapping[str, Any]:
-    """Extract a single order dict from Upstox REST (`dict`, `data: dict|list`) or Portfolio WS."""
+    """Extract the most authoritative order dict from Upstox REST or Portfolio WS payloads."""
+    want = target_order_id.strip() if (target_order_id and target_order_id.strip()) else None
     if isinstance(raw, list):
         rows = [r for r in raw if isinstance(r, Mapping)]
     elif isinstance(raw, Mapping):
@@ -107,23 +168,28 @@ def extract_upstox_order_row(
                 merged = dict(data_val)
                 if first_oid:
                     merged["order_id"] = first_oid
+                if want and merged.get("order_id") and str(merged["order_id"]).strip() != want:
+                    return {}
                 return merged
+            cand_oid = str(data_val.get("order_id") or "").strip()
+            if want and cand_oid and cand_oid != want:
+                return {}
             return dict(data_val)
         else:
+            cand_oid = str(raw.get("order_id") or "").strip()
+            if want and cand_oid and cand_oid != want:
+                return {}
             return raw
     else:
         return {}
 
     if not rows:
         return {}
-    if target_order_id:
-        want = target_order_id.strip()
-        # Note: `/order/history` returns chronological progression; take the LATEST matching row!
+    if want:
         matched = [r for r in rows if str(r.get("order_id") or "").strip() == want]
-        return matched[-1] if matched else {}
-    # For `/order/history` lists of a single order, the last element is the most recent state
-    if len(rows) > 1 and len({str(r.get("order_id") or "") for r in rows}) == 1:
-        return rows[-1]
+        return _select_most_authoritative_order_row(matched) if matched else {}
+    if len(rows) > 1 and len({str(r.get("order_id") or "").strip() for r in rows}) == 1:
+        return _select_most_authoritative_order_row(rows)
     return rows[0]
 
 
