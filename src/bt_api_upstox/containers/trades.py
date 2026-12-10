@@ -125,7 +125,13 @@ class UpstoxTradeData(TradeData):
         oid = str(row.get("order_id") or "").strip()
         self.trade_id = tid if (tid and tid != "0") else (f"{oid}:fill" if oid else None)
         self.order_id = oid or None
-        self.trade_side = str(row.get("transaction_type") or "").strip().upper() or None
+        side_raw = str(row.get("transaction_type") or "").strip().upper()
+        if side_raw in {"B", "BUY"}:
+            self.trade_side = "BUY"
+        elif side_raw in {"S", "SELL"}:
+            self.trade_side = "SELL"
+        else:
+            self.trade_side = side_raw or None
         self.trade_type = str(row.get("product") or "").strip().upper() or None
         self.trade_price = opt_decimal_float(
             row.get("average_price") if row.get("average_price") is not None else row.get("price")

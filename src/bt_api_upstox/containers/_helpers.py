@@ -218,33 +218,54 @@ def extract_upstox_quote_item(
                     if f"{s_seg}|{s_id}" == want_canon:
                         return want_canon, item_val
 
-    # 2. Exact outer key match (e.g. if caller passed `NSE_EQ:NHPC`)
-    if symbol_name and symbol_name in data and isinstance(data[symbol_name], Mapping):
-        found_item: Mapping[str, Any] = data[symbol_name]
-        tok = str(
-            found_item.get("instrument_token") or found_item.get("instrument_key") or ""
-        ).strip()
-        if tok and "|" in tok:
-            with contextlib.suppress(Exception):
-                s_seg, s_id = parse_upstox_symbol(tok)
-                return f"{s_seg}|{s_id}", found_item
-        return symbol_name, found_item
-
-    # 3. First nested quote dict in `data`
-    for outer_key, item_val in data.items():
-        if isinstance(item_val, Mapping) and any(
-            k in item_val for k in ("last_price", "ltp", "ohlc", "depth", "instrument_token")
-        ):
+    # 2. Exact outer key match (e.g. if caller passed `NSE_EQ:NHPC`, case-insensitive)
+    clean_req = symbol_name.strip()
+    if clean_req:
+        if clean_req in data and isinstance(data[clean_req], Mapping):
+            found_item: Mapping[str, Any] = data[clean_req]
             tok = str(
-                item_val.get("instrument_token") or item_val.get("instrument_key") or ""
+                found_item.get("instrument_token") or found_item.get("instrument_key") or ""
             ).strip()
             if tok and "|" in tok:
                 with contextlib.suppress(Exception):
                     s_seg, s_id = parse_upstox_symbol(tok)
-                    return f"{s_seg}|{s_id}", item_val
-            return (want_canon or str(outer_key)), item_val
+                    return f"{s_seg}|{s_id}", found_item
+            return clean_req, found_item
+        upper_req = clean_req.upper()
+        for outer_k, item_v in data.items():
+            if str(outer_k).strip().upper() == upper_req and isinstance(item_v, Mapping):
+                tok = str(
+                    item_v.get("instrument_token") or item_v.get("instrument_key") or ""
+                ).strip()
+                if tok and "|" in tok:
+                    with contextlib.suppress(Exception):
+                        s_seg, s_id = parse_upstox_symbol(tok)
+                        return f"{s_seg}|{s_id}", item_v
+                return str(outer_k), item_v
 
-    # 4. Flat quote object fallback
+    # 3. Flat quote object fallback (verify no conflicting inner `instrument_token`)
     if any(k in data for k in ("last_price", "ltp", "ohlc", "depth")):
-        return (want_canon or symbol_name or None), data
-    return (want_canon or symbol_name or None), {}
+        flat_tok = str(data.get("instrument_token") or data.get("instrument_key") or "").strip()
+        if want_canon is not None and flat_tok and "|" in flat_tok:
+            with contextlib.suppress(Exception):
+                f_seg, f_id = parse_upstox_symbol(flat_tok)
+                if f"{f_seg}|{f_id}" != want_canon:
+                    return want_canon, {}
+        return (want_canon or clean_req or None), data
+
+    # 4. First nested quote dict ONLY when caller did NOT request a specific symbol
+    if not clean_req:
+        for outer_key, item_val in data.items():
+            if isinstance(item_val, Mapping) and any(
+                k in item_val for k in ("last_price", "ltp", "ohlc", "depth", "instrument_token")
+            ):
+                tok = str(
+                    item_val.get("instrument_token") or item_val.get("instrument_key") or ""
+                ).strip()
+                if tok and "|" in tok:
+                    with contextlib.suppress(Exception):
+                        s_seg, s_id = parse_upstox_symbol(tok)
+                        return f"{s_seg}|{s_id}", item_val
+                return str(outer_key), item_val
+
+    return (want_canon or clean_req or None), {}

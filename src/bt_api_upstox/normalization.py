@@ -308,14 +308,18 @@ def to_decimal(raw: Any, default: str | None = "0") -> Decimal:
     return dec
 
 
-def parse_upstox_timestamp_utc(raw_ts: Any) -> datetime:
+def parse_upstox_timestamp_utc(raw_ts: Any, *, strict: bool = False) -> datetime:
     """Parse Upstox ISO-8601 IST strings, `DD-Mon-YYYY HH:MM:SS`, or epoch ms/us/s into UTC."""
     if raw_ts is None or isinstance(raw_ts, bool):
+        if strict:
+            raise ContractError(f"[UPSTOX] Missing or invalid timestamp: {raw_ts!r}")
         return datetime.now(UTC)
 
     if isinstance(raw_ts, int | float):
         val = float(raw_ts)
-        if val <= 0:
+        if not (val > 0.0 and val < 1e18):
+            if strict:
+                raise ContractError(f"[UPSTOX] Out-of-range numeric timestamp: {raw_ts!r}")
             return datetime.now(UTC)
         if val >= 100_000_000_000_000:  # microseconds (e.g. legacy v1 `time_in_micro`)
             val /= 1_000_000.0
@@ -325,6 +329,8 @@ def parse_upstox_timestamp_utc(raw_ts: Any) -> datetime:
 
     text = str(raw_ts).strip()
     if not text or text in {"0", "NA", "--", "1970-01-01 00:00:00"}:
+        if strict:
+            raise ContractError(f"[UPSTOX] Placeholder or empty timestamp: {raw_ts!r}")
         return datetime.now(UTC)
 
     if text.isdigit():
@@ -358,6 +364,8 @@ def parse_upstox_timestamp_utc(raw_ts: Any) -> datetime:
         except ValueError:
             continue
 
+    if strict:
+        raise ContractError(f"[UPSTOX] Unparseable timestamp string: {raw_ts!r}")
     return datetime.now(UTC)
 
 

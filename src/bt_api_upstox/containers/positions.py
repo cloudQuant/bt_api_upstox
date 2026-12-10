@@ -42,19 +42,43 @@ __all__ = [
 ]
 
 
-def extract_upstox_position_row(raw: Any) -> Mapping[str, Any]:
+def extract_upstox_position_row(
+    raw: Any,
+    *,
+    target_symbol: str | None = None,
+) -> Mapping[str, Any]:
     if isinstance(raw, list):
         rows = [r for r in raw if isinstance(r, Mapping)]
-        return rows[0] if rows else {}
-    if isinstance(raw, Mapping):
+    elif isinstance(raw, Mapping):
         data_val = raw.get("data")
         if isinstance(data_val, list):
             rows = [r for r in data_val if isinstance(r, Mapping)]
-            return rows[0] if rows else {}
-        if isinstance(data_val, Mapping):
+        elif isinstance(data_val, Mapping):
             return dict(data_val)
-        return raw
-    return {}
+        else:
+            return raw
+    else:
+        return {}
+
+    if not rows:
+        return {}
+    clean_target = str(target_symbol or "").strip()
+    if clean_target:
+        want_canon: str | None = None
+        if "|" in clean_target:
+            with contextlib.suppress(Exception):
+                s_seg, s_id = parse_upstox_symbol(clean_target)
+                want_canon = f"{s_seg}|{s_id}"
+        want_upper = clean_target.upper()
+        for row in rows:
+            row_ikey = resolve_upstox_row_instrument_key(row)
+            if want_canon is not None and row_ikey == want_canon:
+                return row
+            tsym = str(row.get("trading_symbol") or row.get("tradingsymbol") or "").strip().upper()
+            if row_ikey.upper() == want_upper or tsym == want_upper:
+                return row
+        return {}
+    return rows[0]
 
 
 def resolve_upstox_row_instrument_key(
@@ -102,17 +126,20 @@ class UpstoxPositionData(PositionData):
             )
             self.has_been_json_encoded = True
 
-        row = extract_upstox_position_row(self.position_data)
+        row = extract_upstox_position_row(self.position_data, target_symbol=self.symbol_name)
         self.position_symbol_name = resolve_upstox_row_instrument_key(
             row, fallback_symbol=self.symbol_name or ""
         )
         self.margin_type = str(row.get("product") or "D").strip().upper() or None
 
+        has_intraday_fields = (
+            "day_buy_quantity" in row or "day_sell_quantity" in row or "overnight_quantity" in row
+        )
         is_holding = (
             str(row.get("update_type") or "").strip().lower() == "holding"
-            or "isin" in row
             or "t1_quantity" in row
             or "cnc_used_quantity" in row
+            or ("isin" in row and not has_intraday_fields and (self.margin_type in {"D", "CNC"}))
         )
         if is_holding:
             base_qty = to_decimal(row.get("quantity"), "0")

@@ -77,11 +77,12 @@ def map_upstox_container_order_status(
     key = str(raw_status).strip().lower()
     mapped = _UPSTOX_CONTAINER_STATUS_MAP.get(key, OrderStatus.UNKNOWN)
     if (
-        mapped == OrderStatus.ACCEPTED
+        mapped in {OrderStatus.SUBMITTED, OrderStatus.ACCEPTED}
         and filled_qty is not None
         and filled_qty > 0.0
-        and (orig_qty is None or filled_qty < orig_qty)
     ):
+        if orig_qty is not None and orig_qty > 0.0 and filled_qty >= orig_qty:
+            return OrderStatus.COMPLETED
         return OrderStatus.PARTIAL
     return mapped
 

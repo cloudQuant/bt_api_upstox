@@ -27,7 +27,7 @@ from decimal import Decimal
 from typing import Any
 
 from bt_api_base.containers.bars.bar import BarData
-from bt_api_base.contracts.errors import MalformedPayloadError
+from bt_api_base.contracts.errors import ContractError, MalformedPayloadError
 from bt_api_base.contracts.models import BarSnapshot
 
 from bt_api_upstox.containers._helpers import (
@@ -35,13 +35,40 @@ from bt_api_upstox.containers._helpers import (
     opt_decimal_float,
     snapshot_payload,
 )
-from bt_api_upstox.normalization import parse_upstox_timestamp_utc, to_decimal
+from bt_api_upstox.normalization import (
+    normalize_upstox_timeframe,
+    parse_upstox_timestamp_utc,
+    to_decimal,
+)
 
 __all__ = [
     "UpstoxBarData",
     "expand_upstox_historical_bars",
     "project_upstox_bar_snapshots",
 ]
+
+
+def _resolve_bar_duration_seconds(timeframe: str) -> int:
+    raw = str(timeframe or "").strip()
+    try:
+        return normalize_upstox_timeframe(raw).bar_duration_seconds
+    except ContractError:
+        if "/" in raw:
+            unit, iv_str = raw.split("/", 1)
+            if iv_str.strip().isdigit():
+                mult = int(iv_str.strip())
+                u_low = unit.strip().lower()
+                if u_low.startswith("min"):
+                    return 60 * mult
+                if u_low.startswith("hour"):
+                    return 3600 * mult
+                if u_low.startswith("day"):
+                    return 86400 * mult
+                if u_low.startswith("week"):
+                    return 604800 * mult
+                if u_low.startswith("month"):
+                    return 2592000 * mult
+        return 0
 
 
 def _candle_array_to_dict(item: Any) -> dict[str, Any]:
@@ -123,9 +150,10 @@ class UpstoxBarData(BarData):
         if raw_ts is not None and not isinstance(raw_ts, bool):
             ts_sec = parse_upstox_timestamp_utc(raw_ts).timestamp()
 
+        dur_sec = _resolve_bar_duration_seconds(self.timeframe)
         self.server_time = ts_sec
         self.open_time = ts_sec
-        self.close_time = ts_sec
+        self.close_time = (ts_sec + float(dur_sec)) if ts_sec is not None else None
         self.open_price = opt_decimal_float(row.get("open"))
         self.high_price = opt_decimal_float(row.get("high"))
         self.low_price = opt_decimal_float(row.get("low"))
@@ -182,7 +210,12 @@ def project_upstox_bar_snapshots(
     rows = _extract_candle_rows(decoded)
     by_ts: dict[datetime, BarSnapshot] = {}
     for row in rows:
-        open_dt = parse_upstox_timestamp_utc(row.get("timestamp")).astimezone(UTC)
+        try:
+            open_dt = parse_upstox_timestamp_utc(row.get("timestamp"), strict=True).astimezone(UTC)
+        except ContractError as exc:
+            raise MalformedPayloadError(
+                f"[UPSTOX] Corrupt candle timestamp on {symbol}: {row.get('timestamp')!r}"
+            ) from exc
         o_dec = to_decimal(row.get("open"), default=None)
         h_dec = to_decimal(row.get("high"), default=None)
         l_dec = to_decimal(row.get("low"), default=None)

@@ -508,3 +508,97 @@ def test_bhs04_path_param_encoding_strict_order_params_date_windows_and_async_pa
             assert len(positions) == 2
 
     asyncio.run(_run_async_parity())
+
+
+def test_bhs05_container_cross_symbol_isolation_partial_status_positions_and_bar_times() -> None:
+    from bt_api_base.containers.orders.order import OrderStatus
+    from bt_api_base.contracts.errors import MalformedPayloadError
+
+    from bt_api_upstox.containers import (
+        UpstoxOrderBookData,
+        UpstoxPositionData,
+        UpstoxTickerData,
+        UpstoxTradeData,
+        expand_upstox_historical_bars,
+        map_upstox_container_order_status,
+        project_upstox_bar_snapshots,
+    )
+    from tests.conftest import load_golden
+
+    # 1. Multi-symbol quote payload MUST NOT leak IDEA's ₹12.97 quote when RELIANCE is requested!
+    quote_idea = load_golden("full_market_quote.json")
+    tk_miss = UpstoxTickerData(quote_idea, "NSE_EQ|INE002A01018", "STK", True).init_data()
+    assert tk_miss.get_last_price() is None
+    assert tk_miss.extract_decimals_inr()["last_price"] is None
+
+    ob_miss = UpstoxOrderBookData(quote_idea, "NSE_EQ|INE002A01018", "STK", True).init_data()
+    bids, asks = ob_miss.extract_decimal_levels()
+    assert bids == () and asks == ()
+
+    # 2. Order undergoing modification (`modify pending`) with partial fills stays PARTIAL
+    assert (
+        map_upstox_container_order_status("modify pending", filled_qty=40.0, orig_qty=100.0)
+        == OrderStatus.PARTIAL
+    )
+    assert (
+        map_upstox_container_order_status("open", filled_qty=100.0, orig_qty=100.0)
+        == OrderStatus.COMPLETED
+    )
+
+    # 3. Trade side normalizes short v1/WS `"B"` / `"S"` codes to `"BUY"` / `"SELL"`
+    trd_s = UpstoxTradeData(
+        {
+            "trade_id": "91",
+            "order_id": "81",
+            "instrument_token": "NSE_EQ|INE669E01016",
+            "transaction_type": "S",
+            "average_price": 12.95,
+            "quantity": 50,
+        },
+        "NSE_EQ|INE669E01016",
+        "STK",
+        True,
+    ).init_data()
+    assert trd_s.trade_side == "SELL"
+
+    # 4. Position target symbol filtering & short intraday position carrying `isin` stays SHORT!
+    hld_nhpc = UpstoxPositionData(
+        load_golden("holdings.json"), "NSE_EQ|INE848E01016", "STK", True
+    ).init_data()
+    assert hld_nhpc.position_symbol_name == "NSE_EQ|INE848E01016"
+    assert hld_nhpc.position_volume == pytest.approx(50.0)
+
+    short_with_isin = UpstoxPositionData(
+        {
+            "isin": "INE669E01016",
+            "instrument_token": "NSE_EQ|INE669E01016",
+            "product": "I",
+            "quantity": -150,
+            "day_buy_quantity": 0,
+            "day_sell_quantity": 150,
+            "sell_price": 13.10,
+            "last_price": 12.95,
+        },
+        "NSE_EQ|INE669E01016",
+        "STK",
+        True,
+    ).init_data()
+    assert short_with_isin.position_side == "SHORT"
+    assert short_with_isin.position_volume == pytest.approx(150.0)
+
+    # 5. Bar `close_time == open_time + bar_duration_seconds` and corrupt timestamp rejected
+    bars = expand_upstox_historical_bars(
+        load_golden("historical_daily.json"),
+        symbol_name="NSE_EQ|INE669E01016",
+        timeframe="1d",
+    )
+    assert bars[0].open_time is not None and bars[0].close_time is not None
+    assert bars[0].close_time - bars[0].open_time == pytest.approx(86400.0)
+
+    with pytest.raises(MalformedPayloadError, match="Corrupt candle timestamp"):
+        project_upstox_bar_snapshots(
+            {"data": {"candles": [["NOT-A-VALID-DATE", 10, 12, 9, 11, 100, 0]]}},
+            route="UPSTOX___STK",
+            symbol="NSE_EQ|INE669E01016",
+            timeframe="1d",
+        )
