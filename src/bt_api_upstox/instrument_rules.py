@@ -29,6 +29,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Literal
 
+from bt_api_base.contracts.errors import ContractError
 from bt_api_base.contracts.models import InstrumentId, InstrumentSpec
 
 from bt_api_upstox.auth import UPSTOX_IST_TZ
@@ -40,6 +41,7 @@ from bt_api_upstox.symbol_codec import (
 )
 
 __all__ = [
+    "UPSTOX_MAX_DECOMPRESSED_INSTRUMENTS_BYTES",
     "decompress_upstox_instruments_bytes",
     "parse_upstox_instruments_csv",
     "parse_upstox_instruments_json",
@@ -47,11 +49,33 @@ __all__ = [
     "project_upstox_instrument_rules",
 ]
 
+UPSTOX_MAX_DECOMPRESSED_INSTRUMENTS_BYTES = 128 * 1024 * 1024
 
-def decompress_upstox_instruments_bytes(raw_bytes: bytes) -> str:
-    """Decompress `.gz` (magic `1f 8b`) or plain UTF-8 Upstox BOD instrument payloads."""
+
+def decompress_upstox_instruments_bytes(
+    raw_bytes: bytes,
+    *,
+    max_decompressed_bytes: int = UPSTOX_MAX_DECOMPRESSED_INSTRUMENTS_BYTES,
+) -> str:
+    """Bounded decompression of `.gz` (magic `1f 8b`) or plain UTF-8 BOD instrument payloads."""
+    if isinstance(max_decompressed_bytes, bool) or max_decompressed_bytes <= 0:
+        raise ContractError("[UPSTOX] max_decompressed_bytes must be a positive integer")
     if len(raw_bytes) >= 2 and raw_bytes[:2] == b"\x1f\x8b":
-        return gzip.decompress(raw_bytes).decode("utf-8")
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes)) as gz:
+                chunk = gz.read(max_decompressed_bytes + 1)
+        except (OSError, EOFError) as exc:
+            raise ContractError(f"[UPSTOX] Corrupted gzip BOD instruments payload: {exc}") from exc
+        if len(chunk) > max_decompressed_bytes:
+            raise ContractError(
+                f"[UPSTOX] Decompressed BOD instruments payload exceeds "
+                f"{max_decompressed_bytes} bytes limit"
+            )
+        return chunk.decode("utf-8")
+    if len(raw_bytes) > max_decompressed_bytes:
+        raise ContractError(
+            f"[UPSTOX] BOD instruments payload exceeds {max_decompressed_bytes} bytes limit"
+        )
     return raw_bytes.decode("utf-8")
 
 

@@ -84,7 +84,36 @@ _UAT_HOSTS: frozenset[str] = frozenset(
         f"{_UAT_SUB}.{_UPSTOX_DOMAIN}",
     }
 )
+_TRUSTED_HOSTS: frozenset[str] = (
+    _LIVE_HOSTS
+    | _UAT_HOSTS
+    | frozenset(
+        {
+            f"assets.{_UPSTOX_DOMAIN}",
+            f"service.{_UPSTOX_DOMAIN}",
+        }
+    )
+)
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 _LEGACY_V1_PATH_PREFIXES: tuple[str, ...] = ("/index", "/live")
+
+
+def _is_trusted_or_loopback_host(host: str) -> bool:
+    import ipaddress
+
+    norm = host.strip().lower().rstrip(".")
+    if not norm:
+        return False
+    if norm in _LOOPBACK_HOSTS:
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(norm)
+    except ValueError:
+        return norm in _TRUSTED_HOSTS or norm.endswith(f".{_UPSTOX_DOMAIN}")
+
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    return bool(ip_obj.is_loopback)
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,18 +176,28 @@ def validate_custom_endpoint_url(
     *,
     environment: str,
     kind: Literal["rest", "order", "ws", "instruments"] = "rest",
+    allow_untrusted_host: bool = False,
 ) -> str:
-    """Validate TLS schemes, reject legacy v1 paths, and enforce live vs test host isolation."""
-    cleaned = str(url or "").strip().rstrip("/")
+    """Validate TLS schemes, reject SSRF/untrusted hosts & v1 paths, and enforce host isolation."""
+    raw_str = str(url or "")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_str):
+        raise ContractError(f"[UPSTOX] {kind} URL contains illegal control characters")
+    cleaned = raw_str.strip().rstrip("/")
     if not cleaned:
         raise ContractError(f"[UPSTOX] Empty {kind} URL")
     _reject_legacy_v1_url(cleaned)
 
     parsed = urlparse(cleaned)
     scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
     if not host:
         raise ContractError(f"[UPSTOX] Malformed {kind} URL without hostname: {url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ContractError(f"[UPSTOX] Embedded credentials are forbidden in {kind} URL")
+    if parsed.fragment:
+        raise ContractError(f"[UPSTOX] URL fragment is forbidden in {kind} URL")
+    if kind != "ws" and parsed.query:
+        raise ContractError(f"[UPSTOX] Query parameters are forbidden in base {kind} URL")
 
     if kind == "ws":
         if scheme != "wss":
@@ -166,6 +205,12 @@ def validate_custom_endpoint_url(
     else:
         if scheme != "https":
             raise ContractError(f"[UPSTOX] REST URL must use TLS https://, got {url!r}")
+
+    if not allow_untrusted_host and not _is_trusted_or_loopback_host(host):
+        raise ContractError(
+            f"[UPSTOX] Untrusted or private {kind} host {host!r} blocked (anti-SSRF); "
+            "use official *.upstox.com / loopback hosts or set allow_untrusted_host=True"
+        )
 
     if environment == "live" and host in _UAT_HOSTS:
         raise ContractError(f"[UPSTOX] Test host {host!r} is forbidden when environment='live'")
@@ -193,6 +238,7 @@ def resolve_upstox_endpoint_profile(
     custom_order_url: str | None = None,
     custom_ws_url: str | None = None,
     custom_portfolio_ws_url: str | None = None,
+    allow_untrusted_host: bool = False,
 ) -> UpstoxEndpointProfile:
     """Resolve immutable Upstox v2/v3 endpoint URLs for `live`, test/UAT, or `paper`."""
     resolved_env = parse_upstox_environment(environment, paper=paper)
@@ -200,7 +246,12 @@ def resolve_upstox_endpoint_profile(
 
     default_rest = LIVE_REST_BASE_URL if resolved_env == "live" else UAT_REST_BASE_URL
     rest_url = (
-        validate_custom_endpoint_url(custom_rest_url, environment=resolved_env, kind="rest")
+        validate_custom_endpoint_url(
+            custom_rest_url,
+            environment=resolved_env,
+            kind="rest",
+            allow_untrusted_host=allow_untrusted_host,
+        )
         if custom_rest_url
         else default_rest
     )
@@ -208,7 +259,10 @@ def resolve_upstox_endpoint_profile(
 
     if custom_order_url:
         order_url = validate_custom_endpoint_url(
-            custom_order_url, environment=resolved_env, kind="order"
+            custom_order_url,
+            environment=resolved_env,
+            kind="order",
+            allow_untrusted_host=allow_untrusted_host,
         )
     elif custom_rest_url:
         order_url = rest_url
@@ -220,33 +274,49 @@ def resolve_upstox_endpoint_profile(
 
     if resolved_env == "live":
         mkt_ws: str | None = (
-            validate_custom_endpoint_url(custom_ws_url, environment=resolved_env, kind="ws")
+            validate_custom_endpoint_url(
+                custom_ws_url,
+                environment=resolved_env,
+                kind="ws",
+                allow_untrusted_host=allow_untrusted_host,
+            )
             if custom_ws_url
             else LIVE_MARKET_WS_V3_URL
         )
         pf_ws: str | None = (
             validate_custom_endpoint_url(
-                custom_portfolio_ws_url, environment=resolved_env, kind="ws"
+                custom_portfolio_ws_url,
+                environment=resolved_env,
+                kind="ws",
+                allow_untrusted_host=allow_untrusted_host,
             )
             if custom_portfolio_ws_url
             else LIVE_PORTFOLIO_WS_URL
         )
     else:
         mkt_ws = (
-            validate_custom_endpoint_url(custom_ws_url, environment=resolved_env, kind="ws")
+            validate_custom_endpoint_url(
+                custom_ws_url,
+                environment=resolved_env,
+                kind="ws",
+                allow_untrusted_host=allow_untrusted_host,
+            )
             if custom_ws_url
             else None
         )
         pf_ws = (
             validate_custom_endpoint_url(
-                custom_portfolio_ws_url, environment=resolved_env, kind="ws"
+                custom_portfolio_ws_url,
+                environment=resolved_env,
+                kind="ws",
+                allow_untrusted_host=allow_untrusted_host,
             )
             if custom_portfolio_ws_url
             else None
         )
 
-    rest_host = (urlparse(rest_url).hostname or "").lower()
-    order_host = (urlparse(order_url).hostname or "").lower()
+    rest_host = (urlparse(rest_url).hostname or "").lower().rstrip(".")
+    order_host = (urlparse(order_url).hostname or "").lower().rstrip(".")
     return UpstoxEndpointProfile(
         environment=resolved_env,
         paper=is_paper,

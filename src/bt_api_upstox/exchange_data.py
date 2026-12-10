@@ -161,6 +161,7 @@ class UpstoxExchangeData(ExchangeData):
         custom_order_url: str | None = None,
         custom_ws_url: str | None = None,
         custom_portfolio_ws_url: str | None = None,
+        allow_untrusted_host: bool = False,
     ) -> None:
         super().__init__()
         self.profile: UpstoxEndpointProfile = resolve_upstox_endpoint_profile(
@@ -171,6 +172,7 @@ class UpstoxExchangeData(ExchangeData):
             custom_order_url=custom_order_url,
             custom_ws_url=custom_ws_url,
             custom_portfolio_ws_url=custom_portfolio_ws_url,
+            allow_untrusted_host=allow_untrusted_host,
         )
         self.exchange_name = "UPSTOX"
         self.asset_type = asset_type.strip().upper() or "STK"
@@ -238,6 +240,7 @@ class UpstoxExchangeDataStock(UpstoxExchangeData):
         custom_order_url: str | None = None,
         custom_ws_url: str | None = None,
         custom_portfolio_ws_url: str | None = None,
+        allow_untrusted_host: bool = False,
     ) -> None:
         super().__init__(
             asset_type="STK",
@@ -248,4 +251,5 @@ class UpstoxExchangeDataStock(UpstoxExchangeData):
             custom_order_url=custom_order_url,
             custom_ws_url=custom_ws_url,
             custom_portfolio_ws_url=custom_portfolio_ws_url,
+            allow_untrusted_host=allow_untrusted_host,
         )

@@ -24,6 +24,8 @@ Grounded in `https://upstox.com/developer/api-documentation/authentication/`:
 from __future__ import annotations
 
 import base64
+import hmac
+import ipaddress
 import json
 import re
 from collections.abc import Mapping, MutableMapping
@@ -35,7 +37,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 from bt_api_base.adapter.security import CredentialBinding
 from bt_api_base.contracts.errors import ContractError, CredentialConflictError
 
-from bt_api_upstox.environment import LIVE_REST_BASE_URL
+from bt_api_upstox.environment import LIVE_REST_BASE_URL, validate_custom_endpoint_url
 
 __all__ = [
     "UPSTOX_API_VERSION_HEADER",
@@ -53,6 +55,7 @@ __all__ = [
     "is_upstox_token_expired",
     "normalize_bearer_token",
     "validate_no_control_chars",
+    "validate_upstox_redirect_uri",
 ]
 
 UPSTOX_IST_TZ = timezone(timedelta(hours=5, minutes=30))
@@ -297,26 +300,74 @@ def build_upstox_rest_headers(
     return headers
 
 
+def validate_upstox_redirect_uri(redirect_uri: str) -> str:
+    """Validate OAuth 2.0 `redirect_uri` (`https://` or RFC 8252 loopback `http://`)."""
+    cleaned = validate_no_control_chars(str(redirect_uri or "").strip(), field_name="redirect_uri")
+    if not cleaned:
+        raise ContractError("[UPSTOX] redirect_uri must be non-empty")
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        raise ContractError(f"[UPSTOX] Malformed redirect_uri without hostname: {cleaned!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ContractError("[UPSTOX] Embedded credentials are forbidden in redirect_uri")
+    if parsed.fragment:
+        raise ContractError("[UPSTOX] URL fragment is forbidden in redirect_uri")
+
+    is_loopback = host in {"localhost", "127.0.0.1", "::1"}
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            ip_obj = ip_obj.ipv4_mapped
+        is_loopback = bool(ip_obj.is_loopback)
+        if not is_loopback and (
+            ip_obj.is_private
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_unspecified
+            or ip_obj.is_reserved
+        ):
+            raise ContractError(
+                f"[UPSTOX] Private/link-local literal IP {host!r} is forbidden in redirect_uri"
+            )
+    except ValueError:
+        pass
+
+    if scheme == "https":
+        return cleaned
+    if scheme == "http" and is_loopback:
+        return cleaned
+    raise ContractError(
+        "[UPSTOX] redirect_uri must use https:// (or http:// on loopback localhost/127.0.0.1)"
+    )
+
+
 def build_upstox_oauth_dialog_url(
     binding: CredentialBinding,
     *,
     redirect_uri: str | None = None,
     state: str | None = None,
     rest_base_url: str = LIVE_REST_BASE_URL,
+    allow_untrusted_host: bool = False,
 ) -> str:
     """Build Step-1 OAuth 2.0 dialog URL (`GET /v2/login/authorization/dialog`)."""
     client_id = validate_no_control_chars(
         str(binding.api_key or "").strip(), field_name="client_id"
     )
-    redir = validate_no_control_chars(
-        str(redirect_uri or binding.public_metadata.get("redirect_uri") or "").strip(),
-        field_name="redirect_uri",
-    )
-    if not client_id or not redir:
+    raw_redir = str(redirect_uri or binding.public_metadata.get("redirect_uri") or "").strip()
+    if not client_id or not raw_redir:
         raise ContractError(
             "[UPSTOX] OAuth 2.0 authorization dialog requires both api_key (client_id) "
             "and redirect_uri"
         )
+    redir = validate_upstox_redirect_uri(raw_redir)
+    base_clean = validate_custom_endpoint_url(
+        rest_base_url,
+        environment="live",
+        kind="rest",
+        allow_untrusted_host=allow_untrusted_host,
+    )
     params: dict[str, str] = {
         "response_type": "code",
         "client_id": client_id,
@@ -324,7 +375,7 @@ def build_upstox_oauth_dialog_url(
     }
     if state is not None and str(state).strip():
         params["state"] = validate_no_control_chars(str(state).strip(), field_name="state")
-    return f"{rest_base_url.rstrip('/')}/login/authorization/dialog?{urlencode(params)}"
+    return f"{base_clean}/login/authorization/dialog?{urlencode(params)}"
 
 
 def extract_auth_code_from_redirect(
@@ -332,24 +383,27 @@ def extract_auth_code_from_redirect(
     *,
     expected_state: str | None = None,
 ) -> str:
-    """Extract single-use `?code=...` (and verify optional CSRF `state`) from OAuth callback URL."""
+    """Extract single-use `?code=...` (and verify optional CSRF `state` in constant time)."""
     cleaned = validate_no_control_chars(str(redirect_url or "").strip(), field_name="redirect_url")
     if not cleaned:
         raise ContractError("[UPSTOX] redirect_url must be non-empty")
     parsed = urlparse(cleaned)
+    safe_origin = f"{parsed.scheme}://{parsed.netloc}{parsed.path}" if parsed.scheme else "callback"
     qs = parse_qs(parsed.query)
     if expected_state is not None:
+        clean_expected = validate_no_control_chars(str(expected_state), field_name="expected_state")
         got_states = qs.get("state") or []
         got_state = str(got_states[0]).strip() if got_states else ""
-        if got_state != expected_state:
-            raise ContractError(
-                f"[UPSTOX] OAuth callback state mismatch: "
-                f"expected {expected_state!r}, got {got_state!r}"
-            )
+        if not hmac.compare_digest(got_state.encode("utf-8"), clean_expected.encode("utf-8")):
+            raise ContractError("[UPSTOX] OAuth callback CSRF state mismatch")
+    oauth_errors = qs.get("error") or []
+    if oauth_errors:
+        err_code = validate_no_control_chars(str(oauth_errors[0]).strip(), field_name="oauth_error")
+        raise ContractError(f"[UPSTOX] OAuth authorization failed on {safe_origin}: {err_code}")
     codes = qs.get("code") or []
     code = str(codes[0]).strip() if codes else ""
     if not code:
-        raise ContractError(f"[UPSTOX] OAuth callback URL does not contain 'code': {cleaned!r}")
+        raise ContractError(f"[UPSTOX] OAuth callback URL {safe_origin!r} does not contain 'code'")
     return validate_no_control_chars(code, field_name="code")
 
 
@@ -367,15 +421,13 @@ def build_upstox_oauth_token_form(
     client_secret = validate_no_control_chars(
         str(binding.api_secret or "").strip(), field_name="client_secret"
     )
-    redir = validate_no_control_chars(
-        str(redirect_uri or binding.public_metadata.get("redirect_uri") or "").strip(),
-        field_name="redirect_uri",
-    )
-    if not clean_code or not client_id or not client_secret or not redir:
+    raw_redir = str(redirect_uri or binding.public_metadata.get("redirect_uri") or "").strip()
+    if not clean_code or not client_id or not client_secret or not raw_redir:
         raise ContractError(
             "[UPSTOX] POST /login/authorization/token requires code, api_key (client_id), "
             "api_secret (client_secret), and redirect_uri"
         )
+    redir = validate_upstox_redirect_uri(raw_redir)
     return {
         "code": clean_code,
         "client_id": client_id,

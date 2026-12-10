@@ -139,6 +139,7 @@ class UpstoxRequestData(Feed, RestFeedMixin):
         custom_order_url = working_kwargs.pop("custom_order_url", None)
         custom_ws_url = working_kwargs.pop("custom_ws_url", None)
         custom_portfolio_ws_url = working_kwargs.pop("custom_portfolio_ws_url", None)
+        allow_untrusted_host = bool(working_kwargs.pop("allow_untrusted_host", False))
         working_kwargs.pop("allow_env_credentials", None)
         sync_transport: httpx.BaseTransport | None = working_kwargs.pop("transport", None)
         async_transport: httpx.AsyncBaseTransport | None = working_kwargs.pop(
@@ -154,6 +155,7 @@ class UpstoxRequestData(Feed, RestFeedMixin):
         working_kwargs.setdefault("exchange_name", "UPSTOX")
         super().__init__(data_queue, **working_kwargs)
         self._http_client.close()
+        self._allow_untrusted_host = allow_untrusted_host
 
         try:
             self.asset_type = str(working_kwargs.get("asset_type") or "STK").strip().upper()
@@ -167,6 +169,7 @@ class UpstoxRequestData(Feed, RestFeedMixin):
                 custom_portfolio_ws_url=(
                     str(custom_portfolio_ws_url) if custom_portfolio_ws_url is not None else None
                 ),
+                allow_untrusted_host=allow_untrusted_host,
             )
             self._environment: str = self._params.environment
             self.paper: bool = self._params.paper
@@ -635,6 +638,7 @@ class UpstoxRequestData(Feed, RestFeedMixin):
             redirect_uri=redirect_uri,
             state=state,
             rest_base_url=self._profile.rest_base_url,
+            allow_untrusted_host=self._allow_untrusted_host,
         )
 
     def exchange_oauth_code_for_token(
@@ -765,13 +769,24 @@ class UpstoxRequestData(Feed, RestFeedMixin):
     # ------------------------------------------------------------------
     # Public BOD Instruments Download (`assets.upstox.com`)
     # ------------------------------------------------------------------
+    @staticmethod
+    def _validate_instruments_catalog_name(exchange: str) -> str:
+        import re
+
+        clean_ex = validate_no_control_chars(
+            str(exchange or "complete").strip(), field_name="exchange"
+        )
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", clean_ex):
+            raise ContractError(
+                f"[UPSTOX] Invalid BOD instruments exchange catalog name {exchange!r}"
+            )
+        return clean_ex
+
     def download_instruments_json(self, exchange: str = "complete") -> str:
         """Download and decompress BOD `{complete,NSE,BSE,MCX,suspended}.json.gz`."""
         if self._is_closed:
             raise ContractError("[UPSTOX] UpstoxRequestData is already closed")
-        clean_ex = validate_no_control_chars(
-            str(exchange or "complete").strip(), field_name="exchange"
-        )
+        clean_ex = self._validate_instruments_catalog_name(exchange)
         path = f"/{clean_ex}.json.gz"
         client = self.instruments_http_engine._get_client()
         resp = client.get(path, headers={"Accept": "application/json, application/gzip"})
@@ -787,9 +802,7 @@ class UpstoxRequestData(Feed, RestFeedMixin):
         """Download and decompress BOD `{complete,NSE,BSE,MCX,suspended}.csv.gz`."""
         if self._is_closed:
             raise ContractError("[UPSTOX] UpstoxRequestData is already closed")
-        clean_ex = validate_no_control_chars(
-            str(exchange or "complete").strip(), field_name="exchange"
-        )
+        clean_ex = self._validate_instruments_catalog_name(exchange)
         path = f"/{clean_ex}.csv.gz"
         client = self.instruments_http_engine._get_client()
         resp = client.get(path, headers={"Accept": "text/csv, application/gzip"})
