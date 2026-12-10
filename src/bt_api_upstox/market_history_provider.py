@@ -6,16 +6,21 @@ Grounded in Upstox Historical Candle Data v2 & v3:
   `1w` (`week`, 10-year window), `1M` (`month`, 10-year window).
 - v3 (`/v3/historical-candle/{instrument_key}/{unit}/{interval}/{to_date}/{from_date}`):
   `5m` (`minutes/5`), `15m` (`minutes/15`), `1h` (`hours/1`).
+- Same-day intraday bars (`/v2/historical-candle/intraday/...` and
+  `/v3/historical-candle/intraday/...`) are merged automatically when an intraday timeframe window
+  spans the current IST trading day.
 """
 
 from __future__ import annotations
 
+import contextlib
 import math
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from bt_api_base.contracts.errors import ContractError
 from bt_api_base.market_history_protocol import MarketBar, MarketHistoryPage, MarketHistoryRequest
 from bt_api_base.market_history_provider_protocol import (
     MarketHistoryProviderBinding,
@@ -30,6 +35,7 @@ from bt_api_upstox.containers.bars import project_upstox_bar_snapshots
 from bt_api_upstox.errors import is_upstox_payload_error
 from bt_api_upstox.feeds.stock import UpstoxRequestDataStock
 from bt_api_upstox.normalization import normalize_upstox_timeframe
+from bt_api_upstox.symbol_codec import parse_upstox_symbol
 
 __all__ = [
     "UPSTOX_HISTORY_EXCHANGE",
@@ -121,15 +127,21 @@ class UpstoxMarketHistoryProvider:
             or key.depth is not None
         ):
             raise UpstoxMarketHistoryProviderError("UNSUPPORTED_UPSTOX_HISTORY_KEY")
+        try:
+            seg, ident = parse_upstox_symbol(instrument.native_symbol)
+            canon_symbol = f"{seg}|{ident}"
+        except ContractError:
+            raise UpstoxMarketHistoryProviderError("UNSUPPORTED_UPSTOX_HISTORY_KEY") from None
 
         timeframe = key.timeframe
         if timeframe not in UPSTOX_HISTORY_TIMEFRAMES:
             raise UpstoxMarketHistoryProviderError("UNSUPPORTED_UPSTOX_HISTORY_TIMEFRAME")
+        tf_spec = normalize_upstox_timeframe(timeframe)
         if (
             type(request.limit) is not int
             or request.limit <= 0
             or type(request.bar_duration_seconds) is not int
-            or request.bar_duration_seconds <= 0
+            or request.bar_duration_seconds != tf_spec.bar_duration_seconds
         ):
             raise UpstoxMarketHistoryProviderError("INVALID_HISTORY_REQUEST")
 
@@ -141,15 +153,16 @@ class UpstoxMarketHistoryProvider:
         if end > now:
             raise UpstoxMarketHistoryProviderError("UPSTOX_HISTORY_END_IN_FUTURE")
 
-        tf_spec = normalize_upstox_timeframe(timeframe)
+        today_ist = now.astimezone(UPSTOX_IST_TZ).strftime("%Y-%m-%d")
         deadline = self._monotonic() + timeout
-        duration = timedelta(seconds=request.bar_duration_seconds)
+        duration = timedelta(seconds=tf_spec.bar_duration_seconds)
         max_chunk = timedelta(days=max(1, tf_spec.max_lookback_days - 1))
 
         found: dict[datetime, Any] = {}
         cursor = start
         windows = 0
         exhausted = False
+        fetched_intraday_today = False
 
         while cursor < end and windows < _MAX_SCAN_WINDOWS:
             if (deadline - self._monotonic()) <= 0:
@@ -159,7 +172,7 @@ class UpstoxMarketHistoryProvider:
             to_ist = seg_end.astimezone(UPSTOX_IST_TZ).strftime("%Y-%m-%d")
             try:
                 resp = self._request_data.get_kline(
-                    instrument.native_symbol,
+                    canon_symbol,
                     period=timeframe,
                     count=request.limit + 1,
                     from_date=from_ist,
@@ -172,14 +185,70 @@ class UpstoxMarketHistoryProvider:
             if is_upstox_payload_error(raw):
                 raise UpstoxMarketHistoryProviderError("UPSTOX_HISTORY_REQUEST_FAILED")
             try:
-                snaps = project_upstox_bar_snapshots(
-                    raw,
-                    route=UPSTOX_HISTORY_EXCHANGE,
-                    symbol=instrument.native_symbol,
-                    timeframe=timeframe,
+                snaps = list(
+                    project_upstox_bar_snapshots(
+                        raw,
+                        route=UPSTOX_HISTORY_EXCHANGE,
+                        symbol=canon_symbol,
+                        timeframe=timeframe,
+                    )
                 )
             except Exception:
                 raise UpstoxMarketHistoryProviderError("INVALID_UPSTOX_HISTORY_RESPONSE") from None
+
+            if (
+                tf_spec.is_intraday_capable
+                and not fetched_intraday_today
+                and from_ist <= today_ist <= to_ist
+                and (deadline - self._monotonic()) > 0
+            ):
+                fetched_intraday_today = True
+                if not snaps:
+                    try:
+                        intra_resp = self._request_data.get_kline(
+                            canon_symbol,
+                            period=timeframe,
+                            count=request.limit + 1,
+                            intraday_only=True,
+                        )
+                        intra_raw = intra_resp.get_input_data()
+                    except Exception:
+                        raise UpstoxMarketHistoryProviderError(
+                            "UPSTOX_HISTORY_REQUEST_FAILED"
+                        ) from None
+                    if is_upstox_payload_error(intra_raw):
+                        raise UpstoxMarketHistoryProviderError("UPSTOX_HISTORY_REQUEST_FAILED")
+                    try:
+                        snaps.extend(
+                            project_upstox_bar_snapshots(
+                                intra_raw,
+                                route=UPSTOX_HISTORY_EXCHANGE,
+                                symbol=canon_symbol,
+                                timeframe=timeframe,
+                            )
+                        )
+                    except Exception:
+                        raise UpstoxMarketHistoryProviderError(
+                            "INVALID_UPSTOX_HISTORY_RESPONSE"
+                        ) from None
+                else:
+                    with contextlib.suppress(Exception):
+                        intra_resp = self._request_data.get_kline(
+                            canon_symbol,
+                            period=timeframe,
+                            count=request.limit + 1,
+                            intraday_only=True,
+                        )
+                        intra_raw = intra_resp.get_input_data()
+                        if not is_upstox_payload_error(intra_raw):
+                            snaps.extend(
+                                project_upstox_bar_snapshots(
+                                    intra_raw,
+                                    route=UPSTOX_HISTORY_EXCHANGE,
+                                    symbol=canon_symbol,
+                                    timeframe=timeframe,
+                                )
+                            )
 
             windows += 1
             observed_now = self._utc_clock().astimezone(UTC)
@@ -263,6 +332,10 @@ def _create_upstox_market_history_binding(
         or route.instrument.product_type != "STK"
     ):
         raise MarketHistoryProviderContractError("MARKET_HISTORY_PROVIDER_ROUTE_INVALID")
+    try:
+        parse_upstox_symbol(route.instrument.native_symbol)
+    except ContractError:
+        raise MarketHistoryProviderContractError("MARKET_HISTORY_PROVIDER_ROUTE_INVALID") from None
     if route.timeframe not in UPSTOX_HISTORY_TIMEFRAMES:
         raise MarketHistoryProviderContractError("MARKET_HISTORY_PROVIDER_TIMEFRAME_UNAVAILABLE")
     key = MarketSubscriptionKey(

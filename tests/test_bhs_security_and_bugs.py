@@ -1058,3 +1058,101 @@ def test_bhs08_driver_closed_guards_crossed_book_per_exchange_specs_and_commodit
             _ = driver.export_hot_state()
         with pytest.raises(ContractError, match="closed"):
             _ = driver.raw_target()
+
+
+def test_bhs09_history_provider_symbol_duration_guards_and_same_day_intraday_merge() -> None:
+    from datetime import UTC, datetime
+
+    from bt_api_base.market_history_protocol import MarketHistoryRequest
+    from bt_api_base.market_protocol import MarketInstrumentKey, MarketSubscriptionKey
+
+    from bt_api_upstox.market_history_provider import (
+        UpstoxMarketHistoryProvider,
+        UpstoxMarketHistoryProviderError,
+    )
+
+    seen_paths: list[str] = []
+
+    def _mock_hist(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        if "/historical-candle/intraday/" in request.url.path:
+            # 09:15 IST (03:45Z, closed @ 03:50Z) and 09:20 IST (03:50Z, unclosed @ 03:53Z!)
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": {
+                        "candles": [
+                            ["2026-11-13T09:20:00+05:30", 12.90, 12.98, 12.88, 12.97, 900, 0],
+                            ["2026-11-13T09:15:00+05:30", 12.80, 12.92, 12.78, 12.90, 1500, 0],
+                        ]
+                    },
+                },
+            )
+        # Historical archive returns empty array on same-day query
+        return httpx.Response(200, json={"status": "success", "data": {"candles": []}})
+
+    with UpstoxRequestDataStock(
+        environment="live",
+        access_token="eyJ.live.tok",
+        transport=httpx.MockTransport(_mock_hist),
+    ) as feed:
+        # Clock is 2026-11-13 03:53:00Z (09:23 IST): 09:15-09:20 closed, 09:20-09:25 still open!
+        provider = UpstoxMarketHistoryProvider(
+            feed,
+            utc_clock=lambda: datetime(2026, 11, 13, 3, 53, tzinfo=UTC),
+        )
+
+        # 1. Invalid Upstox native_symbol rejected before any wire hit
+        bad_inst = MarketInstrumentKey(
+            provider="upstox",
+            venue="UPSTOX",
+            environment="live",
+            product_type="STK",
+            instrument_id="BAD_NO_PIPE",
+            native_symbol="BAD_NO_PIPE",
+        )
+        bad_req = MarketHistoryRequest(
+            key=MarketSubscriptionKey(
+                source_ref="upstox-api-v2",
+                entitlement_ref="upstox-market-data-v2",
+                instrument=bad_inst,
+                channel="bar",
+                timeframe="5m",
+            ),
+            start_time_utc="2026-11-13T03:45:00Z",
+            end_time_utc="2026-11-13T03:52:00Z",
+            limit=10,
+        )
+        with pytest.raises(UpstoxMarketHistoryProviderError) as bad_exc:
+            provider.fetch(bad_req, timeout_seconds=10.0)
+        assert bad_exc.value.code == "UNSUPPORTED_UPSTOX_HISTORY_KEY"
+        assert seen_paths == []
+
+        # 2. Same-day 5m query merges `/v3/historical-candle/intraday/...` & filters unclosed bar!
+        good_inst = MarketInstrumentKey(
+            provider="upstox",
+            venue="UPSTOX",
+            environment="live",
+            product_type="STK",
+            instrument_id="NSE_EQ|INE669E01016",
+            native_symbol="NSE_EQ|INE669E01016",
+        )
+        good_req = MarketHistoryRequest(
+            key=MarketSubscriptionKey(
+                source_ref="upstox-api-v2",
+                entitlement_ref="upstox-market-data-v2",
+                instrument=good_inst,
+                channel="bar",
+                timeframe="5m",
+            ),
+            start_time_utc="2026-11-13T03:45:00Z",
+            end_time_utc="2026-11-13T03:52:00Z",
+            limit=10,
+        )
+        page = provider.fetch(good_req, timeout_seconds=10.0)
+        assert len(page.bars) == 1
+        assert page.bars[0].open_time_utc == "2026-11-13T03:45:00Z"
+        assert page.bars[0].close_time_utc == "2026-11-13T03:50:00Z"
+        assert page.bars[0].close == "12.9"
+        assert any("/v3/historical-candle/intraday/" in p for p in seen_paths)
