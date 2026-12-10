@@ -63,11 +63,16 @@ UPSTOX_AMBIGUOUS_WRITE_CODES: frozenset[str] = frozenset(
     }
 )
 
-_JWT_PATTERN = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
+_JWT_PATTERN = re.compile(r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")
 _BEARER_PATTERN = re.compile(r"(?i)(Bearer\s+)([A-Za-z0-9._~+/-]+)")
 _TOKEN_KV_PATTERN = re.compile(
-    r"(?i)(access[-_]token|analytics[-_]token|extended[-_]token|sandbox[-_]token|"
-    r"client_secret|api_secret|pin|totp|code)([\"'\s:=]+)([^\s\"',}&]+)"
+    r"(?i)(access[-_]token|analytics[-_]token|extended[-_]token|sandbox[-_]token|uat[-_]token|"
+    r"client_secret|api_secret|x[-_]api[-_]key|pin|totp|code)"
+    r"([\"'\s:=]+)([^\s\"',}&]+)"
+)
+_URL_SECRET_QUERY_PATTERN = re.compile(
+    r"(?i)([?&](?:code|token|access_token|analytics_token|extended_token|client_secret|"
+    r"api_secret|pin|totp)=)([^&#\s\"']+)"
 )
 
 
@@ -93,6 +98,7 @@ def redact_upstox_sensitive_data(
         return ""
     scrubbed = _JWT_PATTERN.sub("***REDACTED_JWT***", text)
     scrubbed = _BEARER_PATTERN.sub(r"\1***REDACTED***", scrubbed)
+    scrubbed = _URL_SECRET_QUERY_PATTERN.sub(r"\1***REDACTED***", scrubbed)
     scrubbed = _TOKEN_KV_PATTERN.sub(r"\1\2***REDACTED***", scrubbed)
     if binding is not None:
         candidates = [

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Self
 
 import httpx
 from bt_api_base.adapter.security import CredentialBinding
@@ -48,7 +49,11 @@ from bt_api_upstox.environment import (
     UAT_ENABLED_ENDPOINT_KEYS,
     UpstoxEndpointProfile,
 )
-from bt_api_upstox.errors import UpstoxErrorTranslator, is_upstox_payload_error
+from bt_api_upstox.errors import (
+    UpstoxErrorTranslator,
+    is_upstox_payload_error,
+    redact_upstox_sensitive_data,
+)
 from bt_api_upstox.exchange_data import UPSTOX_V3_ENDPOINT_KEYS, UpstoxExchangeDataStock
 from bt_api_upstox.instrument_rules import decompress_upstox_instruments_bytes
 
@@ -147,8 +152,21 @@ class UpstoxRequestData(Feed, RestFeedMixin):
         )
         rate_limiter: RateLimiter | None = working_kwargs.pop("rate_limiter", None)
         enable_rate_limit: bool | None = working_kwargs.pop("enable_rate_limit", None)
-        timeout_sec = float(working_kwargs.pop("timeout_sec", working_kwargs.get("timeout", 10.0)))
-        max_read_retries = int(working_kwargs.pop("max_read_retries", 2))
+        raw_timeout = working_kwargs.pop("timeout_sec", working_kwargs.get("timeout", 10.0))
+        if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int | float):
+            raise ContractError(
+                f"[UPSTOX] timeout_sec must be a positive number, got {raw_timeout!r}"
+            )
+        timeout_sec = float(raw_timeout)
+        if not math.isfinite(timeout_sec) or timeout_sec <= 0.0:
+            raise ContractError(f"[UPSTOX] timeout_sec must be finite and > 0, got {raw_timeout!r}")
+
+        raw_retries = working_kwargs.pop("max_read_retries", 2)
+        if isinstance(raw_retries, bool) or not isinstance(raw_retries, int) or raw_retries < 0:
+            raise ContractError(
+                f"[UPSTOX] max_read_retries must be a non-negative integer, got {raw_retries!r}"
+            )
+        max_read_retries = raw_retries
 
         binding = extract_upstox_credentials(working_kwargs)
 
@@ -156,6 +174,7 @@ class UpstoxRequestData(Feed, RestFeedMixin):
         super().__init__(data_queue, **working_kwargs)
         self._http_client.close()
         self._allow_untrusted_host = allow_untrusted_host
+        self._engine_lock = threading.RLock()
 
         try:
             self.asset_type = str(working_kwargs.get("asset_type") or "STK").strip().upper()
@@ -176,6 +195,8 @@ class UpstoxRequestData(Feed, RestFeedMixin):
             self._profile: UpstoxEndpointProfile = self._params.profile
             self._credential_binding: CredentialBinding = binding
             self._token_expiry_utc: datetime | None = None
+            self._timeout_sec = timeout_sec
+            self._max_read_retries = max_read_retries
 
             is_mock_transport = isinstance(sync_transport, httpx.MockTransport) or isinstance(
                 async_transport, httpx.MockTransport
@@ -191,86 +212,8 @@ class UpstoxRequestData(Feed, RestFeedMixin):
 
             self._sync_transport = sync_transport
             self._async_transport = async_transport
-
-            self.http_engine = HttpEngine(
-                venue="UPSTOX",
-                base_url=self._profile.rest_base_url,
-                timeout_sec=timeout_sec,
-                max_read_retries=max_read_retries,
-                rate_limiter=self._rate_limiter,
-                binding=self._credential_binding,
-                transport=sync_transport,
-            )
-            self.v3_http_engine = HttpEngine(
-                venue="UPSTOX",
-                base_url=self._profile.rest_v3_base_url,
-                timeout_sec=timeout_sec,
-                max_read_retries=max_read_retries,
-                rate_limiter=self._rate_limiter,
-                binding=self._credential_binding,
-                transport=sync_transport,
-            )
-            self.order_http_engine = HttpEngine(
-                venue="UPSTOX",
-                base_url=self._profile.order_base_url,
-                timeout_sec=timeout_sec,
-                max_read_retries=0,
-                rate_limiter=self._rate_limiter,
-                binding=self._credential_binding,
-                transport=sync_transport,
-            )
-            self.order_v3_http_engine = HttpEngine(
-                venue="UPSTOX",
-                base_url=self._profile.order_v3_base_url,
-                timeout_sec=timeout_sec,
-                max_read_retries=0,
-                rate_limiter=self._rate_limiter,
-                binding=self._credential_binding,
-                transport=sync_transport,
-            )
-            self.async_http_engine = AsyncHttpEngine(
-                venue="UPSTOX",
-                base_url=self._profile.rest_base_url,
-                timeout_sec=timeout_sec,
-                max_read_retries=max_read_retries,
-                rate_limiter=self._rate_limiter,
-                binding=self._credential_binding,
-                transport=async_transport,
-            )
-            self.async_v3_http_engine = AsyncHttpEngine(
-                venue="UPSTOX",
-                base_url=self._profile.rest_v3_base_url,
-                timeout_sec=timeout_sec,
-                max_read_retries=max_read_retries,
-                rate_limiter=self._rate_limiter,
-                binding=self._credential_binding,
-                transport=async_transport,
-            )
-            self.async_order_http_engine = AsyncHttpEngine(
-                venue="UPSTOX",
-                base_url=self._profile.order_base_url,
-                timeout_sec=timeout_sec,
-                max_read_retries=0,
-                rate_limiter=self._rate_limiter,
-                binding=self._credential_binding,
-                transport=async_transport,
-            )
-            self.async_order_v3_http_engine = AsyncHttpEngine(
-                venue="UPSTOX",
-                base_url=self._profile.order_v3_base_url,
-                timeout_sec=timeout_sec,
-                max_read_retries=0,
-                rate_limiter=self._rate_limiter,
-                binding=self._credential_binding,
-                transport=async_transport,
-            )
-            self.instruments_http_engine = HttpEngine(
-                venue="UPSTOX",
-                base_url=self._profile.instruments_base_url,
-                timeout_sec=max(timeout_sec, 25.0),
-                max_read_retries=max_read_retries,
-                transport=sync_transport,
-            )
+            self._sync_engines: dict[str, HttpEngine] = {}
+            self._async_engines: dict[str, AsyncHttpEngine] = {}
             self._wire_local = threading.local()
             self._is_closed = False
             self._connected = True
@@ -279,21 +222,155 @@ class UpstoxRequestData(Feed, RestFeedMixin):
                 self._close_sync_engines()
             raise
 
+    def _get_or_create_sync_engine(
+        self,
+        slot: str,
+        *,
+        base_url: str,
+        timeout_sec: float,
+        max_read_retries: int,
+        authenticated: bool = True,
+    ) -> HttpEngine:
+        with self._engine_lock:
+            if self._is_closed:
+                raise ContractError("[UPSTOX] UpstoxRequestData is already closed")
+            eng = self._sync_engines.get(slot)
+            if eng is None:
+                eng = HttpEngine(
+                    venue="UPSTOX",
+                    base_url=base_url,
+                    timeout_sec=timeout_sec,
+                    max_read_retries=max_read_retries,
+                    rate_limiter=self._rate_limiter if authenticated else None,
+                    binding=self._credential_binding if authenticated else None,
+                    transport=self._sync_transport,
+                )
+                self._sync_engines[slot] = eng
+            return eng
+
+    def _get_or_create_async_engine(
+        self,
+        slot: str,
+        *,
+        base_url: str,
+        max_read_retries: int,
+    ) -> AsyncHttpEngine:
+        with self._engine_lock:
+            if self._is_closed:
+                raise ContractError("[UPSTOX] UpstoxRequestData is already closed")
+            eng = self._async_engines.get(slot)
+            if eng is None:
+                eng = AsyncHttpEngine(
+                    venue="UPSTOX",
+                    base_url=base_url,
+                    timeout_sec=self._timeout_sec,
+                    max_read_retries=max_read_retries,
+                    rate_limiter=self._rate_limiter,
+                    binding=self._credential_binding,
+                    transport=self._async_transport,
+                )
+                self._async_engines[slot] = eng
+            return eng
+
+    @property
+    def http_engine(self) -> HttpEngine:
+        return self._get_or_create_sync_engine(
+            "rest_v2",
+            base_url=self._profile.rest_base_url,
+            timeout_sec=self._timeout_sec,
+            max_read_retries=self._max_read_retries,
+        )
+
+    @http_engine.setter
+    def http_engine(self, value: HttpEngine) -> None:
+        with self._engine_lock:
+            self._sync_engines["rest_v2"] = value
+
+    @property
+    def v3_http_engine(self) -> HttpEngine:
+        return self._get_or_create_sync_engine(
+            "rest_v3",
+            base_url=self._profile.rest_v3_base_url,
+            timeout_sec=self._timeout_sec,
+            max_read_retries=self._max_read_retries,
+        )
+
+    @property
+    def order_http_engine(self) -> HttpEngine:
+        return self._get_or_create_sync_engine(
+            "order_v2",
+            base_url=self._profile.order_base_url,
+            timeout_sec=self._timeout_sec,
+            max_read_retries=0,
+        )
+
+    @property
+    def order_v3_http_engine(self) -> HttpEngine:
+        return self._get_or_create_sync_engine(
+            "order_v3",
+            base_url=self._profile.order_v3_base_url,
+            timeout_sec=self._timeout_sec,
+            max_read_retries=0,
+        )
+
+    @property
+    def instruments_http_engine(self) -> HttpEngine:
+        return self._get_or_create_sync_engine(
+            "instruments",
+            base_url=self._profile.instruments_base_url,
+            timeout_sec=max(self._timeout_sec, 25.0),
+            max_read_retries=self._max_read_retries,
+            authenticated=False,
+        )
+
+    @property
+    def async_http_engine(self) -> AsyncHttpEngine:
+        return self._get_or_create_async_engine(
+            "async_rest_v2",
+            base_url=self._profile.rest_base_url,
+            max_read_retries=self._max_read_retries,
+        )
+
+    @async_http_engine.setter
+    def async_http_engine(self, value: AsyncHttpEngine) -> None:
+        with self._engine_lock:
+            self._async_engines["async_rest_v2"] = value
+
+    @property
+    def async_v3_http_engine(self) -> AsyncHttpEngine:
+        return self._get_or_create_async_engine(
+            "async_rest_v3",
+            base_url=self._profile.rest_v3_base_url,
+            max_read_retries=self._max_read_retries,
+        )
+
+    @property
+    def async_order_http_engine(self) -> AsyncHttpEngine:
+        return self._get_or_create_async_engine(
+            "async_order_v2",
+            base_url=self._profile.order_base_url,
+            max_read_retries=0,
+        )
+
+    @property
+    def async_order_v3_http_engine(self) -> AsyncHttpEngine:
+        return self._get_or_create_async_engine(
+            "async_order_v3",
+            base_url=self._profile.order_v3_base_url,
+            max_read_retries=0,
+        )
+
     def _close_sync_engines(self) -> None:
-        for attr in (
-            "http_engine",
-            "v3_http_engine",
-            "order_http_engine",
-            "order_v3_http_engine",
-            "instruments_http_engine",
-        ):
-            eng = getattr(self, attr, None)
-            if eng is not None:
-                eng.close()
+        with self._engine_lock:
+            engines = list(self._sync_engines.values())
+            self._sync_engines.clear()
+        for eng in engines:
+            eng.close()
 
     @property
     def credential_binding(self) -> CredentialBinding:
-        return self._credential_binding
+        with self._engine_lock:
+            return self._credential_binding
 
     @property
     def environment(self) -> str:
@@ -301,51 +378,76 @@ class UpstoxRequestData(Feed, RestFeedMixin):
 
     @property
     def is_closed(self) -> bool:
-        return self._is_closed
+        with self._engine_lock:
+            return self._is_closed
 
     @property
     def user_id(self) -> str:
-        return str(self._credential_binding.public_metadata.get("user_id") or "").strip()
+        with self._engine_lock:
+            return str(self._credential_binding.public_metadata.get("user_id") or "").strip()
 
     def has_credentials(self, *, for_write: bool = False) -> bool:
-        if self._is_closed:
-            return False
-        if for_write:
-            if not has_writable_upstox_token(
-                self._credential_binding, environment=self._environment
-            ):
+        with self._engine_lock:
+            if self._is_closed:
                 return False
-        elif not has_usable_upstox_token(self._credential_binding, environment=self._environment):
+            binding = self._credential_binding
+            exp = self._token_expiry_utc
+        if for_write:
+            if not has_writable_upstox_token(binding, environment=self._environment):
+                return False
+        elif not has_usable_upstox_token(binding, environment=self._environment):
             return False
         return not is_upstox_token_expired(
-            self._credential_binding,
+            binding,
             environment=self._environment,
             for_write=for_write,
-            explicit_expiry_utc=self._token_expiry_utc,
+            explicit_expiry_utc=exp,
         )
 
     def is_connected(self) -> bool:
-        return self._connected and not self._is_closed
+        with self._engine_lock:
+            return self._connected and not self._is_closed
 
     def connect(self) -> None:
-        if self._is_closed:
-            raise ContractError("[UPSTOX] Cannot reconnect a closed UpstoxRequestData instance")
-        self._connected = True
+        with self._engine_lock:
+            if self._is_closed:
+                raise ContractError("[UPSTOX] Cannot reconnect a closed UpstoxRequestData instance")
+            self._connected = True
+
+    def close(self) -> None:
+        with self._engine_lock:
+            self._connected = False
+            self._is_closed = True
+        self._close_sync_engines()
+        super().close()
 
     def disconnect(self) -> None:
-        self._connected = False
-        self._is_closed = True
-        self._close_sync_engines()
-        super().disconnect()
+        self.close()
 
     async def aclose(self) -> None:
-        self._connected = False
-        self._is_closed = True
+        with self._engine_lock:
+            self._connected = False
+            self._is_closed = True
+            async_engines = list(self._async_engines.values())
+            self._async_engines.clear()
         self._close_sync_engines()
-        await self.async_http_engine.aclose()
-        await self.async_v3_http_engine.aclose()
-        await self.async_order_http_engine.aclose()
-        await self.async_order_v3_http_engine.aclose()
+        for eng in async_engines:
+            await eng.aclose()
+        super().close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        self.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        await self.aclose()
 
     def get_environment_info(self) -> dict[str, Any]:
         return {
@@ -602,26 +704,21 @@ class UpstoxRequestData(Feed, RestFeedMixin):
         if user_id and str(user_id).strip():
             meta["user_id"] = validate_no_control_chars(str(user_id).strip(), field_name="user_id")
 
-        self._credential_binding = CredentialBinding(
-            venue="UPSTOX",
-            api_key=self._credential_binding.api_key,
-            api_secret=self._credential_binding.api_secret,
-            passphrase=self._credential_binding.passphrase,
-            extra_secrets=extra,
-            public_metadata=meta,
-        )
-        for eng in (
-            self.http_engine,
-            self.v3_http_engine,
-            self.order_http_engine,
-            self.order_v3_http_engine,
-            self.async_http_engine,
-            self.async_v3_http_engine,
-            self.async_order_http_engine,
-            self.async_order_v3_http_engine,
-        ):
-            eng.binding = self._credential_binding
-        self._token_expiry_utc = compute_next_upstox_daily_expiry_utc()
+        with self._engine_lock:
+            self._credential_binding = CredentialBinding(
+                venue="UPSTOX",
+                api_key=self._credential_binding.api_key,
+                api_secret=self._credential_binding.api_secret,
+                passphrase=self._credential_binding.passphrase,
+                extra_secrets=extra,
+                public_metadata=meta,
+            )
+            for sync_eng in self._sync_engines.values():
+                if sync_eng.binding is not None:
+                    sync_eng.binding = self._credential_binding
+            for async_eng in self._async_engines.values():
+                async_eng.binding = self._credential_binding
+            self._token_expiry_utc = compute_next_upstox_daily_expiry_utc()
 
     # ------------------------------------------------------------------
     # OAuth 2.0, TOTP, Indie Token Request & Logout (v2/v3)
@@ -791,10 +888,11 @@ class UpstoxRequestData(Feed, RestFeedMixin):
         client = self.instruments_http_engine._get_client()
         resp = client.get(path, headers={"Accept": "application/json, application/gzip"})
         if resp.status_code >= 400:
+            safe_detail = redact_upstox_sensitive_data(resp.text[:200], self.credential_binding)
             raise RequestFailedError(
                 venue="UPSTOX",
                 status_code=resp.status_code,
-                message=f"GET {path} failed with HTTP {resp.status_code}",
+                message=f"GET {path} failed with HTTP {resp.status_code}: {safe_detail}",
             )
         return decompress_upstox_instruments_bytes(resp.content)
 
@@ -807,10 +905,11 @@ class UpstoxRequestData(Feed, RestFeedMixin):
         client = self.instruments_http_engine._get_client()
         resp = client.get(path, headers={"Accept": "text/csv, application/gzip"})
         if resp.status_code >= 400:
+            safe_detail = redact_upstox_sensitive_data(resp.text[:200], self.credential_binding)
             raise RequestFailedError(
                 venue="UPSTOX",
                 status_code=resp.status_code,
-                message=f"GET {path} failed with HTTP {resp.status_code}",
+                message=f"GET {path} failed with HTTP {resp.status_code}: {safe_detail}",
             )
         return decompress_upstox_instruments_bytes(resp.content)
 

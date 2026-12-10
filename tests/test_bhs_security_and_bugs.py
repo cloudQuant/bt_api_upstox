@@ -141,3 +141,87 @@ def test_bhs01_bounded_gzip_decompression_and_bod_path_traversal_guard() -> None
                 feed.download_instruments_csv(bad_catalog)
     finally:
         feed.disconnect()
+
+
+def test_bhs02_lazy_top_level_imports_lazy_engines_context_managers_and_redaction() -> None:
+    import asyncio
+    import os
+    import subprocess
+    import sys
+
+    import bt_api_upstox
+    from bt_api_upstox.errors import redact_upstox_sensitive_data
+
+    # 1. Subprocess import of `bt_api_upstox` must not eagerly load driver or feed modules
+    code = (
+        "import sys, bt_api_upstox; "
+        "assert 'bt_api_upstox.live_route_driver' not in sys.modules; "
+        "assert 'bt_api_upstox.feeds.stock' not in sys.modules; "
+        "assert callable(bt_api_upstox.build_manifest)"
+    )
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=dict(os.environ),
+    )
+    assert proc.returncode == 0
+    for sym in bt_api_upstox.__all__:
+        assert hasattr(bt_api_upstox, sym)
+    with pytest.raises(AttributeError):
+        _ = bt_api_upstox.NonExistentAttributeXYZ
+
+    # 2. Invalid timeout_sec / max_read_retries (bool, <=0, NaN, negative) rejected
+    for bad_to in (True, 0, -5.0, float("nan"), float("inf")):
+        with pytest.raises(ContractError, match="timeout_sec"):
+            UpstoxRequestDataStock(timeout_sec=bad_to)
+    for bad_ret in (True, -1, 1.5):
+        with pytest.raises(ContractError, match="max_read_retries"):
+            UpstoxRequestDataStock(max_read_retries=bad_ret)  # type: ignore[arg-type]
+
+    # 3. Zero HTTP engines instantiated on construction; sync & async context managers clean up
+    with UpstoxRequestDataStock(
+        environment="live",
+        access_token="eyJ.short.tok",
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, json={"status": "success", "data": {"user_id": "U1"}})
+        ),
+    ) as sync_feed:
+        assert len(sync_feed._sync_engines) == 0
+        assert len(sync_feed._async_engines) == 0
+        _ = sync_feed.get_profile()
+        assert list(sync_feed._sync_engines.keys()) == ["rest_v2"]
+        assert len(sync_feed._async_engines) == 0
+    assert sync_feed.is_closed is True
+    with pytest.raises(ContractError, match="closed"):
+        _ = sync_feed.http_engine
+
+    async def _run_async_lifecycle() -> None:
+        async with UpstoxRequestDataStock(
+            environment="live",
+            access_token="eyJ.short.tok",
+            async_transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200, json={"status": "success", "data": {"user_id": "U1"}}
+                )
+            ),
+        ) as async_feed:
+            res = await async_feed.async_request("get_profile")
+            assert res.get_input_data()["data"]["user_id"] == "U1"
+            assert list(async_feed._async_engines.keys()) == ["async_rest_v2"]
+        assert async_feed.is_closed is True
+
+    asyncio.run(_run_async_lifecycle())
+
+    # 4. Short JWT & URL query secrets scrubbed
+    short_jwt = "eyJ.shortSeg.sigSeg99"
+    url_msg = (
+        f"Failed callback https://app.example.test/cb?code=AUTH9988&client_secret=SEC1122 "
+        f"tok={short_jwt} uat_token=UAT_SECRET_77"
+    )
+    scrubbed = redact_upstox_sensitive_data(url_msg)
+    assert "AUTH9988" not in scrubbed
+    assert "SEC1122" not in scrubbed
+    assert "shortSeg" not in scrubbed
+    assert "UAT_SECRET_77" not in scrubbed
