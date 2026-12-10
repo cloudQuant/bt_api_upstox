@@ -180,7 +180,7 @@ def validate_custom_endpoint_url(
 ) -> str:
     """Validate TLS schemes, reject SSRF/untrusted hosts & v1 paths, and enforce host isolation."""
     raw_str = str(url or "")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_str):
+    if any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in raw_str):
         raise ContractError(f"[UPSTOX] {kind} URL contains illegal control characters")
     cleaned = raw_str.strip().rstrip("/")
     if not cleaned:
@@ -212,9 +212,19 @@ def validate_custom_endpoint_url(
             "use official *.upstox.com / loopback hosts or set allow_untrusted_host=True"
         )
 
+    is_upstox_domain = host == _UPSTOX_DOMAIN or host.endswith(f".{_UPSTOX_DOMAIN}")
     if environment == "live" and host in _UAT_HOSTS:
         raise ContractError(f"[UPSTOX] Test host {host!r} is forbidden when environment='live'")
-    if environment in {_UAT_SUB, "uat", "paper"} and host in _LIVE_HOSTS:
+    if environment == "paper" and is_upstox_domain:
+        raise ContractError(
+            f"[UPSTOX] Remote Upstox host {host!r} is forbidden when environment='paper'"
+        )
+    if (
+        environment in {_UAT_SUB, "uat"}
+        and is_upstox_domain
+        and host not in _UAT_HOSTS
+        and not (kind == "instruments" and host == f"assets.{_UPSTOX_DOMAIN}")
+    ):
         raise ContractError(
             f"[UPSTOX] Production live host {host!r} is forbidden when environment={environment!r}"
         )

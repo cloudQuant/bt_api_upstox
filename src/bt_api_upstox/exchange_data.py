@@ -209,11 +209,17 @@ class UpstoxExchangeData(ExchangeData):
             self.raise_path_error(self.exchange_name, key)
         encoded_params: dict[str, str] = {}
         for k, v in params.items():
-            text = str(v).strip()
-            if not text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+            raw_str = str(v)
+            if any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in raw_str):
+                raise ValueError(f"[UPSTOX] Invalid path parameter {k}={v!r}")
+            text = raw_str.strip()
+            if not text or text in {".", ".."}:
                 raise ValueError(f"[UPSTOX] Invalid path parameter {k}={v!r}")
             encoded_params[k] = quote(text, safe="")
-        return str(template).format(**encoded_params)
+        rendered = str(template).format(**encoded_params)
+        if "{" in rendered or "}" in rendered:
+            raise ValueError(f"[UPSTOX] Unresolved path placeholder in {rendered!r}")
+        return rendered
 
     def get_base_url_for_key(self, key: str) -> str:
         is_v3 = key in UPSTOX_V3_ENDPOINT_KEYS

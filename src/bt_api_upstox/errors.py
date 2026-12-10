@@ -45,6 +45,7 @@ __all__ = [
     "extract_upstox_error_fields",
     "extract_upstox_error_from_exception",
     "is_upstox_payload_error",
+    "redact_upstox_payload",
     "redact_upstox_sensitive_data",
 ]
 
@@ -87,6 +88,52 @@ class ClassifiedUpstoxError:
     definite_reject: bool
     execution_unknown: bool
     is_auth_error: bool
+
+
+_SENSITIVE_DICT_KEYS: frozenset[str] = frozenset(
+    {
+        "access_token",
+        "analytics_token",
+        "extended_token",
+        "sandbox_token",
+        "uat_token",
+        "token",
+        "jwt_token",
+        "authorization",
+        "api_secret",
+        "client_secret",
+        "secret_key",
+        "private_key",
+        "x_api_key",
+        "x-api-key",
+        "pin",
+        "totp",
+        "code",
+    }
+)
+
+
+def redact_upstox_payload(
+    value: Any,
+    binding: CredentialBinding | None = None,
+) -> Any:
+    """Recursively scrub secrets from error mappings/sequences before attaching to `context`."""
+    if isinstance(value, str):
+        return redact_upstox_sensitive_data(value, binding)
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            k_str = str(k)
+            if k_str.strip().lower() in _SENSITIVE_DICT_KEYS and v is not None:
+                out[k_str] = "***REDACTED***"
+            else:
+                out[k_str] = redact_upstox_payload(v, binding)
+        return out
+    if isinstance(value, list):
+        return [redact_upstox_payload(item, binding) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_upstox_payload(item, binding) for item in value)
+    return value
 
 
 def redact_upstox_sensitive_data(
@@ -293,8 +340,14 @@ class UpstoxErrorTranslator(DeclarativeErrorTranslator):
     }
 
     @classmethod
-    def translate(cls, raw_error: dict[str, Any], venue: str = "UPSTOX") -> UnifiedError | None:
-        classified = classify_upstox_error(raw_error)
+    def translate(
+        cls,
+        raw_error: dict[str, Any],
+        venue: str = "UPSTOX",
+        *,
+        binding: CredentialBinding | None = None,
+    ) -> UnifiedError | None:
+        classified = classify_upstox_error(raw_error, binding=binding)
         if classified is None:
             return None
         return UnifiedError(
@@ -303,7 +356,7 @@ class UpstoxErrorTranslator(DeclarativeErrorTranslator):
             venue=venue,
             message=classified.message,
             original_error=f"{classified.code}: {classified.message}",
-            context={"raw_response": raw_error},
+            context={"raw_response": redact_upstox_payload(raw_error, binding)},
         )
 
 
@@ -417,22 +470,26 @@ def extract_upstox_error_from_exception(
     if isinstance(raw_sc, int) and not isinstance(raw_sc, bool):
         sc = raw_sc
 
+    decoder = json.JSONDecoder()
+    sources: list[str] = []
     body_text = getattr(exc, "response_text", None) or getattr(exc, "body", None)
-    candidates: list[str] = []
     if isinstance(body_text, str) and body_text.strip():
-        candidates.append(body_text.strip())
+        sources.append(body_text.strip())
     msg_str = str(exc)
-    brace_idx = msg_str.find("{")
-    if brace_idx >= 0:
-        candidates.append(msg_str[brace_idx:])
+    if msg_str:
+        sources.append(msg_str)
 
-    for text in candidates:
-        parsed: Any = None
-        try:
-            parsed = json.loads(text)
-        except ValueError:
-            parsed = None
-        if parsed is not None:
+    for src in sources:
+        search_pos = 0
+        while True:
+            brace_idx = src.find("{", search_pos)
+            if brace_idx < 0:
+                break
+            search_pos = brace_idx + 1
+            try:
+                parsed, _end = decoder.raw_decode(src, brace_idx)
+            except ValueError:
+                continue
             classified = classify_upstox_error(parsed, binding=binding, http_status=sc)
             if classified is not None:
                 return classified
